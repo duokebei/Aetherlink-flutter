@@ -6,6 +6,7 @@ import 'dart:ui' show Size;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
+import '../engine/windows_environment.dart';
 import '../interaction/interaction_js.dart';
 import '../models/browser_exception.dart';
 import '../models/interact_result.dart';
@@ -93,11 +94,21 @@ abstract class BrowserSession {
 /// HeadlessInAppWebView 实现。生命周期由 SessionManager 管理，
 /// 不要直接长期持有。
 class HeadlessBrowserSession implements BrowserSession {
-  HeadlessBrowserSession({UrlPolicy? urlPolicy, PageLoadPoller? poller})
-    : _urlPolicy = urlPolicy ?? UrlPolicy(),
-      _poller = poller ?? const PageLoadPoller();
+  HeadlessBrowserSession({
+    UrlPolicy? urlPolicy,
+    PageLoadPoller? poller,
+    this.windowId,
+  }) : _urlPolicy = urlPolicy ?? UrlPolicy(),
+       _poller = poller ?? const PageLoadPoller();
 
   final UrlPolicy _urlPolicy;
+
+  /// 弹窗会话：页面 onCreateWindow 给出的原生窗口 id。创建 WebView 时
+  /// 带上它，原生侧把这个新 WebView 作为弹窗交给页面——window.opener、
+  /// postMessage、OAuth 回传都保留。为 null 时是普通会话。
+  final int? windowId;
+
+  UrlPolicy get urlPolicy => _urlPolicy;
   final PageLoadPoller _poller;
 
   HeadlessInAppWebView? _headless;
@@ -317,18 +328,21 @@ class HeadlessBrowserSession implements BrowserSession {
   }) => _interact(
     ElementTarget.parse(target),
     (t) => buildFillJs(t, text, submit: submit),
+    verifyWrite: true,
   );
 
   @override
   Future<InteractResult> selectOption(String target, String value) => _interact(
     ElementTarget.parse(target),
     (t) => buildSelectOptionJs(t, value),
+    verifyWrite: true,
   );
 
   Future<InteractResult> _interact(
     ElementTarget target,
-    String Function(ElementTarget) buildJs,
-  ) async {
+    String Function(ElementTarget) buildJs, {
+    bool verifyWrite = false,
+  }) async {
     _ensureAlive();
     final controller = await _requirePage();
     final preUrl = (await controller.getUrl())?.toString();
@@ -353,11 +367,31 @@ class HeadlessBrowserSession implements BrowserSession {
       }
       if (status == 'ok') break;
       final retryable =
-          status == 'invisible' || status == 'disabled' || status == 'notfound';
+          status == 'invisible' ||
+          status == 'disabled' ||
+          status == 'notfound' ||
+          status == 'covered';
       if (!retryable || DateTime.now().isAfter(deadline)) {
         throw _interactError(target, status);
       }
       await Future<void>.delayed(_actionPollInterval);
+    }
+    if (!evalLost && verifyWrite) {
+      // 下一帧回读：React/Vue 等受控组件可能在重渲染时把值改回去。
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      String? check;
+      try {
+        check = (await _evaluate(kVerifyLastWriteJs)) as String?;
+      } on BrowserException {
+        check = null;
+      }
+      if (check == 'rejected') {
+        throw BrowserException(
+          BrowserErrorKind.elementNotFound,
+          '「$target」没有保留写入的值（页面校验或框架把值改回去了）；'
+          '请检查输入格式/页面提示，或先 browser_click 聚焦后再输入',
+        );
+      }
     }
     final result = await _resolveNavigation(
       controller,
@@ -383,7 +417,8 @@ class HeadlessBrowserSession implements BrowserSession {
       case 'stale':
         return const BrowserException(
           BrowserErrorKind.refStale,
-          '@N 引用已失效（页面已导航或快照已重建），请重新 browser_snapshot_dom',
+          '@N 引用已失效（页面已导航、快照已重建或该元素已变成别的控件），'
+          '请重新 browser_snapshot_dom',
         );
       case 'notfound':
         return BrowserException(
@@ -397,6 +432,20 @@ class HeadlessBrowserSession implements BrowserSession {
           '元素 「$target」${status == 'disabled' ? '被禁用' : '不可见'}（已等待 '
           '${_actionWait.inSeconds}s）；页面可能仍在加载或需先展开/滚动',
           transient: true,
+        );
+      case 'covered':
+        return BrowserException(
+          BrowserErrorKind.elementNotFound,
+          '元素「$target」被其他元素遮挡（弹窗/遮罩/悬浮层，已等待 '
+          '${_actionWait.inSeconds}s）；请先关闭遮挡物（browser_snapshot_dom '
+          '找关闭按钮）再操作',
+          transient: true,
+        );
+      case 'ambiguous':
+        return BrowserException(
+          BrowserErrorKind.elementNotFound,
+          'CSS 选择器「$target」匹配到多个可见元素；请改用 browser_snapshot_dom '
+          '给出的 @N 或更精确的选择器',
         );
       case 'notfillable-select':
         return BrowserException(
@@ -693,62 +742,209 @@ $script
     }
   }
 
+  WebViewEnvironment? _environment;
+
+  /// Windows 持久 profile（其它平台为 null）；可见挂载必须用同一个。
+  WebViewEnvironment? get environment => _environment;
+
+  /// headless 与可见挂载共用的同一份设置。
+  InAppWebViewSettings get viewSettings => InAppWebViewSettings(
+    javaScriptCanOpenWindowsAutomatically: true,
+    supportMultipleWindows: true,
+    allowFileAccess: false,
+    allowFileAccessFromFileURLs: false,
+    allowUniversalAccessFromFileURLs: false,
+    mediaPlaybackRequiresUserGesture: true,
+    useShouldOverrideUrlLoading: true,
+  );
+
+  // ---- 全套回调：headless 与 CoDriveWebView 必须挂同一套，转可见后
+  // 对话框/新窗口/崩溃处理不能丢，否则一个 alert 就把页面 JS 卡死。----
+
+  void handleLoadStart(InAppWebViewController _, WebUri? url) =>
+      notifyLoadStart(url?.toString());
+
+  /// 页面加载完成（历史记录用）：URL + 标题。
+  void Function(String url, String title)? onPageLoaded;
+
+  /// 页面触发下载（Content-Disposition / download 属性等）。
+  void Function(String url, String? fileName, String? mimeType)? onDownload;
+
+  String? _lastTitle;
+
+  /// 最后一次加载完成时的页面标题。
+  String? get lastTitle => _lastTitle;
+
+  /// 可见 WebView 报告标题变化（SPA 改标题不触发 loadStop）。
+  void noteTitle(String? title) {
+    if (title != null && title.trim().isNotEmpty) _lastTitle = title.trim();
+  }
+
+  Future<void> handleLoadStop(
+    InAppWebViewController controller,
+    WebUri? url,
+  ) async {
+    notifyLoadStop(url?.toString());
+    final s = url?.toString();
+    if (s == null || s.isEmpty || s == 'about:blank') return;
+    try {
+      _lastTitle = await controller.getTitle();
+    } catch (_) {}
+    onPageLoaded?.call(s, _lastTitle ?? '');
+  }
+
+  void handleDownload(
+    InAppWebViewController _,
+    DownloadStartRequest request,
+  ) {
+    onDownload?.call(
+      request.url.toString(),
+      request.suggestedFilename,
+      request.mimeType,
+    );
+  }
+
+  Future<NavigationActionPolicy> handleNavigation(
+    InAppWebViewController _,
+    NavigationAction action,
+  ) => policeNavigation(action);
+
+  /// 页面请求新窗口（target=_blank / window.open）时的回调：会话管理器
+  /// 设置为"在同一对话里新开一个标签会话"。未设置时退化为当前窗口打开。
+  void Function(String? url, int windowId)? onOpenWindow;
+
+  /// 页面调用 window.close() 时的回调（弹窗登录完成后常见）。
+  void Function()? onCloseWindow;
+
+  void handleCloseWindow(InAppWebViewController _) => onCloseWindow?.call();
+
+  /// 弹窗会话立即创建原生 WebView：页面那边在等这个窗口，不能惰性。
+  Future<void> attachPopup(String? url) async {
+    if (url != null && url != 'about:blank') _lastUrl = url;
+    await _ensureWebView();
+  }
+
+  /// 用户界面导航（不经过智能体控制检查）。
+  Future<void> goBack() async => _controller?.goBack();
+  Future<void> goForward() async => _controller?.goForward();
+  Future<void> reload() async => _controller?.reload();
+  Future<bool> canGoBack() async => await _controller?.canGoBack() ?? false;
+  Future<bool> canGoForward() async =>
+      await _controller?.canGoForward() ?? false;
+
+  /// 界面缩略图（事件流步骤卡片用）：不改视口尺寸、不触发重排，
+  /// 低质量 JPEG 按宽度缩放；未打开页面/失败返回 null，从不抛异常。
+  Future<Uint8List?> thumbnail({int width = 360}) async {
+    final controller = _controller;
+    if (_disposed || _crashed || controller == null) return null;
+    try {
+      return await controller
+          .takeScreenshot(
+            screenshotConfiguration: ScreenshotConfiguration(
+              compressFormat: CompressFormat.JPEG,
+              quality: 45,
+              snapshotWidth: width.toDouble(),
+            ),
+          )
+          .timeout(const Duration(seconds: 3));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 新窗口：交给 [onOpenWindow] 新开标签（同样过 SSRF 复检）。
+  Future<bool> handleCreateWindow(
+    InAppWebViewController controller,
+    CreateWindowAction action,
+  ) async {
+    final target = action.request.url;
+    final blank = target == null || target.toString() == 'about:blank';
+    // about:blank 弹窗（OAuth 常见：先开空窗再导航）放行，后续导航仍逐跳
+    // 过 shouldOverrideUrlLoading 的 SSRF 复检。
+    if (!blank &&
+        await policeNavigation(action) != NavigationActionPolicy.ALLOW) {
+      return false;
+    }
+    final open = onOpenWindow;
+    if (open != null) {
+      // 返回 true：由我们用 windowId 建的新 WebView 承接这个窗口，
+      // 页面拿到真实的 window 对象（opener 关系保留）。
+      open(blank ? null : target.toString(), action.windowId);
+      return true;
+    }
+    if (!blank) await controller.loadUrl(urlRequest: URLRequest(url: target));
+    return false;
+  }
+
+  Future<JsAlertResponse?> handleJsAlert(
+    InAppWebViewController _,
+    JsAlertRequest request,
+  ) async => JsAlertResponse(
+    handledByClient: true,
+    action: JsAlertResponseAction.CONFIRM,
+  );
+
+  Future<JsConfirmResponse?> handleJsConfirm(
+    InAppWebViewController _,
+    JsConfirmRequest request,
+  ) async => JsConfirmResponse(
+    handledByClient: true,
+    action: JsConfirmResponseAction.CANCEL,
+  );
+
+  Future<JsPromptResponse?> handleJsPrompt(
+    InAppWebViewController _,
+    JsPromptRequest request,
+  ) async => JsPromptResponse(
+    handledByClient: true,
+    action: JsPromptResponseAction.CANCEL,
+  );
+
+  void handleRenderProcessGone(
+    InAppWebViewController _,
+    RenderProcessGoneDetail detail,
+  ) {
+    _crashed = true;
+  }
+
+  Future<WebViewRenderProcessAction?> handleRenderProcessUnresponsive(
+    InAppWebViewController _,
+    WebUri? url,
+  ) async {
+    _crashed = true;
+    return WebViewRenderProcessAction.TERMINATE;
+  }
+
+  void handleWebContentProcessTerminated(InAppWebViewController _) {
+    _crashed = true;
+  }
+
   Future<InAppWebViewController> _ensureWebView() async {
     final existing = _controller;
     if (existing != null) return existing;
+    _environment ??= await BrowserWindowsEnvironment.instance.get();
     final created = Completer<InAppWebViewController>();
     final headless = HeadlessInAppWebView(
-      initialSize: const Size(1024, 1536),
-      initialSettings: InAppWebViewSettings(
-        javaScriptCanOpenWindowsAutomatically: false,
-        // headless 不支持真多窗口：开启后 target=_blank 等走
-        // onCreateWindow 降级为当前窗口导航，而不是点了没反应。
-        supportMultipleWindows: true,
-        allowFileAccess: false,
-        allowFileAccessFromFileURLs: false,
-        allowUniversalAccessFromFileURLs: false,
-      ),
+      windowId: windowId,
+      webViewEnvironment: _environment,
+      // 桌面常见视口，避免被识别成奇怪的超高窗口。
+      initialSize: const Size(1280, 900),
+      initialSettings: viewSettings,
       onWebViewCreated: (controller) {
         if (!created.isCompleted) created.complete(controller);
       },
-      onLoadStart: (controller, url) => notifyLoadStart(url?.toString()),
-      onLoadStop: (controller, url) => notifyLoadStop(url?.toString()),
-      // 重定向/页内导航逐跳复检（设计稿 §15.2 第 3 条）。
-      shouldOverrideUrlLoading: (controller, action) =>
-          policeNavigation(action),
-      // 新窗口降级：target=_blank / window.open 在当前窗口导航
-      //（同样过 SSRF 复检），不创建新 WebView。
-      onCreateWindow: (controller, action) async {
-        final target = action.request.url;
-        if (target != null &&
-            await policeNavigation(action) == NavigationActionPolicy.ALLOW) {
-          await controller.loadUrl(urlRequest: URLRequest(url: target));
-        }
-        return false;
-      },
-      // JS 对话框自动处理（对齐 Playwright 缺省 dismiss 语义）：
-      // headless 无人可点，不处理会阻塞页面 JS，后续求值全部超时。
-      onJsAlert: (controller, request) async => JsAlertResponse(
-        handledByClient: true,
-        action: JsAlertResponseAction.CONFIRM,
-      ),
-      onJsConfirm: (controller, request) async => JsConfirmResponse(
-        handledByClient: true,
-        action: JsConfirmResponseAction.CANCEL,
-      ),
-      onJsPrompt: (controller, request) async => JsPromptResponse(
-        handledByClient: true,
-        action: JsPromptResponseAction.CANCEL,
-      ),
-      // 渲染进程崩溃/无响应（Android 低内存常见）：标记后会话
-      // 管理器在下次调用前主动重建并透明恢复，不等调用诡异失败。
-      onRenderProcessGone: (controller, detail) {
-        _crashed = true;
-      },
-      onRenderProcessUnresponsive: (controller, url) async {
-        _crashed = true;
-        return WebViewRenderProcessAction.TERMINATE;
-      },
+      onLoadStart: handleLoadStart,
+      onLoadStop: handleLoadStop,
+      shouldOverrideUrlLoading: handleNavigation,
+      onCreateWindow: handleCreateWindow,
+      onCloseWindow: handleCloseWindow,
+      onDownloadStartRequest: handleDownload,
+      onJsAlert: handleJsAlert,
+      onJsConfirm: handleJsConfirm,
+      onJsPrompt: handleJsPrompt,
+      onRenderProcessGone: handleRenderProcessGone,
+      onRenderProcessUnresponsive: handleRenderProcessUnresponsive,
+      onWebContentProcessDidTerminate: handleWebContentProcessTerminated,
     );
     _headless = headless;
     await headless.run();
@@ -759,7 +955,9 @@ $script
   /// 按未完成处理而非向外抛——否则一次探活失败会把整次等待打死。
   Future<bool> _probeReadyState() async {
     try {
-      return (await _evaluate("document.readyState")) == 'complete';
+      // DOMContentLoaded 即可交互；不等所有图片/字体/广告（旧实现
+      // 等 complete，重站点经常整页超时）。
+      return (await _evaluate("document.readyState")) != 'loading';
     } on BrowserException {
       return false;
     }

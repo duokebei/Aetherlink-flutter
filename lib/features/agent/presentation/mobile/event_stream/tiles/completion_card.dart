@@ -6,40 +6,72 @@ import 'package:aetherlink_flutter/app/di/message_selection_access.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/loop/finish_result_streamer.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_event.dart';
 import 'package:aetherlink_flutter/features/agent/presentation/mobile/event_stream/tiles/event_rail.dart';
+import 'package:aetherlink_flutter/features/agent/presentation/mobile/widgets/agent_copy_menu.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:aetherlink_flutter/features/agent/application/engine/agent_live_text.dart';
+import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_stream.dart';
 
 /// attempt_completion 完成卡片（对标 Roo completion_result）：任务的唯一
 /// 完成标记。结果正文在卡片里边生成边显示，头部「任务完成 · N 轮」，
 /// 取代原来的正文 + 「任务完成」状态行两段式，避免看起来重复。
 /// 被拒（缺 result / stop hook 拦下）时退化成一行弱化提示（仍挂在时间线上）。
 /// 正常完成/提交中的卡片是最终交付物，不挂时间线左轨，占满整行宽度。
-class CompletionCard extends StatelessWidget {
+class CompletionCard extends ConsumerWidget {
   const CompletionCard({required this.event, super.key});
 
   final ToolCallEvent event;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final muted = cs.onSurface.withValues(alpha: 0.5);
     final running = event.state == AgentToolCallState.running;
     final ok = event.state == AgentToolCallState.success;
-    final result = completionResultOf(event);
+    // 生成中从工具参数实时通道取（比落库快照新）。
+    final liveArgs = running
+        ? ref.watch(
+            agentToolStreamProvider.select((m) => m[event.id]?.argsText),
+          )
+        : null;
+    final stored = completionResultOf(event);
+    final result = running
+        ? liveOrStored(
+            liveArgs == null
+                ? null
+                : extractPartialStringField(liveArgs, 'result')?.trim(),
+            stored,
+            streaming: true,
+          )
+        : stored;
+    // 参数已流完 = 结果已定稿：立即按完成显示，引擎收尾（落库 / stop hook /
+    // 状态迁移）在后台进行，不再停在「正在提交结果…」。
+    final settled =
+        running && completionArgsFinal(liveArgs ?? event.argsDetail);
+    final generating = running && !settled;
 
     if (!running && !ok) {
       return EventRail(
         node: Icon(LucideIcons.circleX, size: 12, color: muted),
-        child: Text(
-          event.resultSummary.isNotEmpty ? event.resultSummary : '完成未通过',
-          style: theme.textTheme.labelSmall?.copyWith(color: muted),
+        child: LongPressCopy(
+          entries: () => [
+            CopyEntry(
+              '原因',
+              event.resultSummary.isNotEmpty ? event.resultSummary : '完成未通过',
+            ),
+          ],
+          child: Text(
+            event.resultSummary.isNotEmpty ? event.resultSummary : '完成未通过',
+            style: theme.textTheme.labelSmall?.copyWith(color: muted),
+          ),
         ),
       );
     }
 
     final accent = Colors.green.shade600;
-    final title = running
-        ? '正在提交结果…'
-        : '任务完成${event.resultSummary.isNotEmpty ? ' · ${event.resultSummary}' : ''}';
+    final title = generating
+        ? '正在生成结果…'
+        : '任务完成${ok && event.resultSummary.isNotEmpty ? ' · ${event.resultSummary}' : ''}';
     final style = theme.textTheme.bodyMedium?.copyWith(height: 1.5);
 
     return Padding(
@@ -55,7 +87,10 @@ class CompletionCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            // 头部长按复制整段结果（正文本身可选区复制，生成中不可选）。
+            LongPressCopy(
+              entries: () => [CopyEntry('结果', result)],
+              child: Row(
               children: [
                 Icon(LucideIcons.circleCheck, size: 14, color: accent),
                 const SizedBox(width: 6),
@@ -70,9 +105,10 @@ class CompletionCard extends StatelessWidget {
                 ),
               ],
             ),
-            if (result.isNotEmpty) ...[
+            ),
+            if (result.isNotEmpty || generating) ...[
               const SizedBox(height: 6),
-              running
+              generating
                   ? StreamingMarkdownBody(content: '$result▍', style: style)
                   : SettingAwareMessageSelectionArea(
                       child: AppMarkdown(content: result, style: style),

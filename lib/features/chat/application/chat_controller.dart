@@ -9,6 +9,7 @@ import 'package:aetherlink_flutter/app/di/media_model_access.dart';
 import 'package:aetherlink_flutter/app/di/model_access.dart';
 import 'package:aetherlink_flutter/features/chat/application/combo_executor.dart';
 import 'package:aetherlink_flutter/app/di/model_combo_access.dart';
+import 'package:aetherlink_flutter/app/di/world_book_access.dart' show WorldBookTrigger;
 import 'package:aetherlink_flutter/shared/domain/model_combo.dart';
 import 'package:aetherlink_flutter/core/utils/id_generator.dart';
 import 'package:aetherlink_flutter/features/chat/application/chat_providers.dart';
@@ -28,6 +29,8 @@ import 'package:aetherlink_flutter/features/chat/application/modes/multi_model_s
 import 'package:aetherlink_flutter/features/chat/application/modes/translate_send_service.dart';
 import 'package:aetherlink_flutter/features/chat/application/send/turn_finisher.dart';
 import 'package:aetherlink_flutter/features/chat/application/send/turn_stream_binder.dart';
+import 'package:aetherlink_flutter/features/chat/application/send/world_book_request_builder.dart';
+import 'package:aetherlink_flutter/features/world_book/domain/world_book_turn.dart';
 import 'package:aetherlink_flutter/features/chat/application/chat_state.dart';
 import 'package:aetherlink_flutter/features/chat/application/message_versioning.dart';
 import 'package:aetherlink_flutter/features/chat/application/mcp_tools_controller.dart';
@@ -117,6 +120,15 @@ class ChatController extends _$ChatController {
   /// [_toolExecutor].
   late final LlmHistoryBuilder _historyBuilder = LlmHistoryBuilder(() => ref);
 
+  /// History + 世界书注入 for send / regenerate / resend (not continue).
+  late final WorldBookRequestBuilder _worldBookRequest =
+      WorldBookRequestBuilder(
+        () => ref,
+        repo: () => _repo,
+        assistantId: () => _assistantId,
+        history: _historyBuilder,
+      );
+
   /// Assembles the per-turn system prompt (skills / memory / MCP hints);
   /// extracted to [SystemPromptBuilder].
   late final SystemPromptBuilder _systemPromptBuilder = SystemPromptBuilder(
@@ -162,6 +174,7 @@ class ChatController extends _$ChatController {
     systemFor: _systemFor,
     buildSystemPrompt: _buildSystemPrompt,
     buildSystemPromptWith: _buildSystemPromptWith,
+    worldBook: () => _worldBookRequest,
     joinInjectionSections: _joinInjectionSections,
     knowledgeReferenceBlocks: _knowledgeReferenceBlocks,
     memoryInjectionBlocks: _memoryInjectionBlocks,
@@ -556,12 +569,15 @@ class ChatController extends _$ChatController {
       ctx.contextCount,
     );
     final regexRules = await _sendingRegexRules();
-    final messages = await _buildLlmMessages(
+    final worldBook = await _worldBookRequest.build(
       contextViews,
+      topicId: topicId,
+      userMessageId: userMessageId,
       chatModel: effective,
       regexRules: regexRules,
       toolMode: mcp.mode,
     );
+    final messages = worldBook.messages;
     final memInjection = await collectChatMemoryInjection(
       ref,
       assistantId: _assistantId,
@@ -581,6 +597,7 @@ class ChatController extends _$ChatController {
           modelName: effective.name,
           modelId: effective.id,
           providerName: current.provider.name,
+          worldBook: worldBook.turn,
         ),
       ),
       messages: messages,
@@ -634,6 +651,11 @@ class ChatController extends _$ChatController {
           messageId: assistantMessageId,
           createdAt: assistantTime,
           injection: kbInjection,
+        ),
+        ...WorldBookRequestBuilder.injectionBlocks(
+          worldBook.turn,
+          messageId: assistantMessageId,
+          createdAt: assistantTime,
         ),
       ],
     );
@@ -842,12 +864,17 @@ class ChatController extends _$ChatController {
       ctx.contextCount,
     );
     final regexRules = await _sendingRegexRules();
-    final messages = await _buildLlmMessages(
+    final worldBook = await _worldBookRequest.build(
       contextViews,
+      topicId: target.topicId,
+      userMessageId: target.askId ??
+          WorldBookRequestBuilder.ownerUserId(views.sublist(0, index)),
       chatModel: effective,
       regexRules: regexRules,
       toolMode: mcp.mode,
+      trigger: WorldBookTrigger.regenerate,
     );
+    final messages = worldBook.messages;
     final request = LlmChatRequest(
       model: effective,
       system: _systemFor(
@@ -856,6 +883,7 @@ class ChatController extends _$ChatController {
           modelName: effective.name,
           modelId: effective.id,
           providerName: current.provider.name,
+          worldBook: worldBook.turn,
         ),
       ),
       messages: messages,
@@ -899,6 +927,11 @@ class ChatController extends _$ChatController {
       views: views,
       assistantView: assistantView,
       mcp: mcp,
+      leadingBlocks: WorldBookRequestBuilder.injectionBlocks(
+        worldBook.turn,
+        messageId: messageId,
+        createdAt: now,
+      ),
     );
   }
 
@@ -1025,12 +1058,15 @@ class ChatController extends _$ChatController {
       ctx.contextCount,
     );
     final regexRules = await _sendingRegexRules();
-    final messages = await _buildLlmMessages(
+    final worldBook = await _worldBookRequest.build(
       contextViews,
+      topicId: userMessage.topicId,
+      userMessageId: messageId,
       chatModel: effective,
       regexRules: regexRules,
       toolMode: mcp.mode,
     );
+    final messages = worldBook.messages;
     final request = LlmChatRequest(
       model: effective,
       system: _systemFor(
@@ -1039,6 +1075,7 @@ class ChatController extends _$ChatController {
           modelName: effective.name,
           modelId: effective.id,
           providerName: current.provider.name,
+          worldBook: worldBook.turn,
         ),
       ),
       messages: messages,
@@ -1082,6 +1119,11 @@ class ChatController extends _$ChatController {
       views: views,
       assistantView: assistantView,
       mcp: mcp,
+      leadingBlocks: WorldBookRequestBuilder.injectionBlocks(
+        worldBook.turn,
+        messageId: assistantMessageId,
+        createdAt: now,
+      ),
     );
   }
 
@@ -1135,13 +1177,31 @@ class ChatController extends _$ChatController {
       ctx.contextCount,
     );
     final regexRules = await _sendingRegexRules();
-    final messages = await _buildLlmMessages(
+    // 世界书 is woven into the history only; the partial reply stays last so
+    // nothing is ever injected after the text being continued.
+    final worldBook = await _worldBookRequest.evaluate(
       [...history, views[msgIndex]],
-      chatModel: effective,
-      regexRules: regexRules,
-      dropEmptyAssistant: false,
-      toolMode: mcp.mode,
+      topicId: message.topicId,
+      userMessageId: message.askId ?? WorldBookRequestBuilder.ownerUserId(history),
+      trigger: WorldBookTrigger.continueGeneration,
     );
+    final messages = [
+      ...await _worldBookRequest.inject(
+        history,
+        worldBook,
+        chatModel: effective,
+        regexRules: regexRules,
+        toolMode: mcp.mode,
+        dropEmptyAssistant: false,
+      ),
+      ...await _buildLlmMessages(
+        [views[msgIndex]],
+        chatModel: effective,
+        regexRules: regexRules,
+        dropEmptyAssistant: false,
+        toolMode: mcp.mode,
+      ),
+    ];
 
     // Create a new block id for the continuation segment.
     final continuationBlockId = generateId('block');
@@ -1174,6 +1234,17 @@ class ChatController extends _$ChatController {
     await _streamInto(
       request: LlmChatRequest(
         model: effective,
+        // Continue used to send no system prompt at all (skills / memory /
+        // 世界书 were silently dropped); assemble it like regenerate does.
+        system: _systemFor(
+          mcp,
+          await _buildSystemPrompt(
+            modelName: effective.name,
+            modelId: effective.id,
+            providerName: current.provider.name,
+            worldBook: worldBook,
+          ),
+        ),
         messages: messages,
         maxTokens: ctx.maxTokens,
         temperature: params.temperature,
@@ -1613,10 +1684,12 @@ class ChatController extends _$ChatController {
     required String modelName,
     required String modelId,
     required String providerName,
+    WorldBookTurn worldBook = WorldBookTurn.none,
   }) => _systemPromptBuilder.buildSystemPrompt(
     modelName: modelName,
     modelId: modelId,
     providerName: providerName,
+    worldBook: worldBook,
   );
 
   /// Like [_buildSystemPrompt] but reuses a pre-resolved memory section;
@@ -1626,11 +1699,13 @@ class ChatController extends _$ChatController {
     required String modelName,
     required String modelId,
     required String providerName,
+    WorldBookTurn worldBook = WorldBookTurn.none,
   }) => _systemPromptBuilder.buildSystemPromptWith(
     memorySection,
     modelName: modelName,
     modelId: modelId,
     providerName: providerName,
+    worldBook: worldBook,
   );
 
   /// Assembles the [McpSetup] for the current turn (see [buildMcpSetup]);

@@ -27,6 +27,26 @@ import '../domain/workspace_text_ops.dart' as text_ops;
 /// §3.3): [readFile] above this throws so callers fall back to a range read.
 const int kSshReadFileMaxBytes = 10 * 1024 * 1024;
 
+/// 跨块 UTF-8 流式解码的实时输出回调：多字节字符（中文 3 字节）被切在
+/// 两块之间时不会各自解成 `�`，残余字节留到下一块再拼。
+class _LiveTextSink implements Sink<String> {
+  _LiveTextSink(this._onText);
+  final void Function(String) _onText;
+  @override
+  void add(String data) {
+    if (data.isNotEmpty) _onText(data);
+  }
+
+  @override
+  void close() {}
+}
+
+ByteConversionSink? _liveDecoder(void Function(String chunk)? onOutput) =>
+    onOutput == null
+    ? null
+    : const Utf8Decoder(allowMalformed: true)
+          .startChunkedConversion(_LiveTextSink(onOutput));
+
 const Duration _kConnectTimeout = Duration(seconds: 20);
 
 /// How often the external-change poller re-lists watched directories (SSH-4).
@@ -998,16 +1018,19 @@ class RemoteSshBackend extends WorkspaceBackend {
 
     final out = BytesBuilder(copy: false);
     final err = BytesBuilder(copy: false);
-    void collect(BytesBuilder sink, List<int> chunk) {
+    // stdout / stderr 各一个流式解码器（字节流互不相干，不能共用残余）。
+    final outLive = _liveDecoder(onOutput);
+    final errLive = _liveDecoder(onOutput);
+    void collect(BytesBuilder sink, ByteConversionSink? live, List<int> chunk) {
       sink.add(chunk);
-      onOutput?.call(utf8.decode(chunk, allowMalformed: true));
+      live?.add(chunk);
     }
 
     // forEach（而非 listen+cancel）：session.done 在通道关闭时就完成，
     // 此刻流里可能还有已缓冲未派发的最后一块输出（短命令的全部 stdout
     // 就在这一块里）——cancel 会把它丢掉，必须等流自然结束再取字节。
-    final outDone = session.stdout.forEach((c) => collect(out, c));
-    final errDone = session.stderr.forEach((c) => collect(err, c));
+    final outDone = session.stdout.forEach((c) => collect(out, outLive, c));
+    final errDone = session.stderr.forEach((c) => collect(err, errLive, c));
 
     var timedOut = false;
     var canceled = false;
@@ -1039,6 +1062,8 @@ class RemoteSshBackend extends WorkspaceBackend {
       // 被杀 / 异常关闭时流可能不结束，限时收尾避免永久挂起。
       await Future.wait([outDone, errDone])
           .timeout(const Duration(seconds: 2), onTimeout: () => const []);
+      outLive?.close();
+      errLive?.close();
     }
 
     var stdout = utf8.decode(out.takeBytes(), allowMalformed: true);
@@ -1096,19 +1121,36 @@ class RemoteSshBackend extends WorkspaceBackend {
     String? workingDirectory,
   }) async {
     final client = await _sshClient();
-    final SSHSession session;
+    final pty = SSHPtyConfig(width: columns, height: rows);
+    SSHSession session;
+    var envAccepted = true;
     try {
+      // 远端默认 POSIX 编码时 ls 中文显示成 ?、git 转义成 \346…；
+      // 像 OpenSSH 客户端 SendEnv 一样请求 UTF-8 字符集（只动 LC_CTYPE）。
       session = await client.shell(
-        pty: SSHPtyConfig(width: columns, height: rows),
+        pty: pty,
+        environment: const {'LC_CTYPE': 'C.UTF-8'},
       );
+    } on SSHChannelRequestError {
+      // dartssh2 的 env 请求要求回复：sshd 没配 AcceptEnv（Termux 的 sshd
+      // 默认就没有）会拒绝，整条通道失败。去掉 env 重开，改在 shell 里 export。
+      envAccepted = false;
+      try {
+        session = await client.shell(pty: pty);
+      } catch (e) {
+        throw SshBackendException('打开终端失败 · $e');
+      }
     } catch (e) {
       throw SshBackendException('打开终端失败 · $e');
     }
-    if (workingDirectory != null && workingDirectory.isNotEmpty) {
-      // cd into the workspace root before handing the prompt to the user.
-      session.write(
-        Uint8List.fromList(utf8.encode('cd ${_shellQuote(workingDirectory)}\n')),
-      );
+    final setup = <String>[
+      if (!envAccepted) 'export LC_CTYPE=C.UTF-8',
+      if (workingDirectory != null && workingDirectory.isNotEmpty)
+        'cd ${_shellQuote(workingDirectory)}',
+    ];
+    if (setup.isNotEmpty) {
+      // 合成一行，在交出提示符前执行（cd 到工作区根目录）。
+      session.write(Uint8List.fromList(utf8.encode('${setup.join(' && ')}\n')));
     }
     return _SshShellSession(session);
   }

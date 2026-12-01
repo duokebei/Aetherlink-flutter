@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:aetherlink_flutter/features/workspace/application/workspace_session_pool.dart';
@@ -65,6 +66,15 @@ class _FakeExecBackend extends WorkspaceBackend {
     shells.add(shell);
     return shell;
   }
+}
+
+/// 中断收尾的探针哨兵 nonce（`p` 前缀）。
+String _probeNonceOf(_FakeShell shell) {
+  final match = RegExp(
+    '__AETHER_DONE_(p[a-z0-9]+)_',
+  ).firstMatch(shell.written.toString());
+  expect(match, isNotNull, reason: '中断后应写入探针哨兵');
+  return match!.group(1)!;
 }
 
 String _nonceOf(_FakeShell shell) {
@@ -241,23 +251,17 @@ void main() {
     expect(session.outputCursor, r2.cursor);
   });
 
-  test('用户键入未回车的半行时 exec 拒绝执行，不写入命令', () async {
+  test('用户键入未回车的半行时 exec 照常执行：先清行再写命令', () async {
     final session = await pool.create();
     final shell = backend.shells.single;
     session.writeUserInput('rm -');
-    expect(session.isUserTyping, isTrue);
-    await expectLater(
-      session.exec('echo hi'),
-      throwsA(
-        isA<WorkspaceSessionException>().having(
-          (e) => e.message,
-          'message',
-          contains('用户正在'),
-        ),
-      ),
-    );
-    expect(shell.written.toString(), isNot(contains('__AETHER_DONE_')));
-    expect(session.busy, isFalse);
+    shell.written.clear();
+    final future = session.exec('echo hi');
+    await Future<void>.delayed(Duration.zero);
+    expect(shell.written.toString(), startsWith('\x05\x15'));
+    final nonce = _nonceOf(shell);
+    shell.emit('hi\n__AETHER_DONE_${nonce}_0__\n');
+    expect((await future).exitCode, 0);
   });
 
   test('用户回车后不再占用，exec 先发 Ctrl-U 清行再写命令', () async {
@@ -287,14 +291,42 @@ void main() {
     expect(session.isUserTyping, isFalse);
   });
 
-  test('exec 期间 interrupt 立即收尾（Ctrl-C 后哨兵不会再来），会话释放', () async {
+  test('exec 期间 interrupt 立即返回结果，但等探针回来（shell 回到提示符）才释放', () async {
     final session = await pool.create();
+    final shell = backend.shells.single;
     final future = session.exec('sleep 999');
     await Future<void>.delayed(Duration.zero);
     session.interrupt();
     final result = await future;
     expect(result.canceled, isTrue);
+    // 旧进程可能还在收尾：先保持占用。
+    expect(session.busy, isTrue);
+    final probe = _probeNonceOf(shell);
+    // 回显里的 `%s__` 原文不算数。
+    shell.emit("printf '\\n__AETHER_DONE_${probe}_%s__\\n'\n");
+    await Future<void>.delayed(Duration.zero);
+    expect(session.busy, isTrue);
+    shell.emit('\n__AETHER_DONE_${probe}_0__\n');
+    await Future<void>.delayed(Duration.zero);
     expect(session.busy, isFalse);
+  });
+
+  test('interrupt 后探针一直不回来：最多等 kInterruptSettleTimeout 后释放', () {
+    fakeAsync((async) {
+      late PooledWorkspaceSession session;
+      pool.create().then((s) => session = s);
+      async.flushMicrotasks();
+      session.exec('npm install');
+      async.flushMicrotasks();
+      session.interrupt();
+      async.flushMicrotasks();
+      expect(session.busy, isTrue);
+      async.elapse(kInterruptSettleTimeout - const Duration(milliseconds: 100));
+      expect(session.busy, isTrue);
+      async.elapse(const Duration(milliseconds: 200));
+      async.flushMicrotasks();
+      expect(session.busy, isFalse);
+    });
   });
 
   test('超时后 interrupt 释放仍在等哨兵的 busy 会话', () async {
@@ -303,6 +335,11 @@ void main() {
     await session.exec('sleep 999', timeout: const Duration(milliseconds: 20));
     expect(session.busy, isTrue);
     session.writeInput('\x03');
+    await Future<void>.delayed(Duration.zero);
+    // 等 shell 回到提示符（探针哨兵）才释放。
+    expect(session.busy, isTrue);
+    final probe = _probeNonceOf(shell);
+    shell.emit('\n__AETHER_DONE_${probe}_130__\n');
     await Future<void>.delayed(Duration.zero);
     expect(session.busy, isFalse);
     shell.written.clear();
@@ -352,5 +389,260 @@ void main() {
     b.markWaitingInput();
     a.markWaitingInput();
     await futureA;
+  });
+  group('共用终端：人和 AI 用同一个会话', () {
+    test('acquireDefault 复用用户手动新建的会话', () async {
+      final user = await pool.create(name: 'mine', owner: SessionOwner.user);
+      final picked = await pool.acquireDefault();
+      expect(picked.id, user.id);
+    });
+
+    test('acquireDefault 不因用户正在键入而另开会话', () async {
+      final typing = await pool.create();
+      typing.writeUserInput('git sta');
+      final picked = await pool.acquireDefault();
+      expect(picked.id, typing.id);
+    });
+
+    test('共用会话正忙时 acquireDefault 仍返回它，由 exec 拒绝且不另开', () async {
+      final s = await pool.create();
+      final running = s.exec('sleep 100', timeout: const Duration(milliseconds: 1));
+      await running; // 超时返回，命令仍在前台
+      expect(s.busy, isTrue);
+      final picked = await pool.acquireDefault();
+      expect(picked.id, s.id);
+      await expectLater(
+        picked.exec('ls'),
+        throwsA(
+          isA<WorkspaceSessionException>().having(
+            (e) => e.message,
+            'message',
+            contains('没有执行'),
+          ),
+        ),
+      );
+      expect(pool.list(), hasLength(1));
+    });
+
+    test('后台任务会话不作为共用终端', () async {
+      await pool.create(name: '${kBackgroundSessionPrefix}x');
+      final picked = await pool.acquireDefault();
+      expect(isBackgroundSessionName(picked.name), isFalse);
+      expect(pool.list(), hasLength(2));
+    });
+
+    test('create 默认 owner 为 ai（兼容旧调用）', () async {
+      final s = await pool.create();
+      expect(s.owner, SessionOwner.ai);
+    });
+  });
+
+  group('视图接入期间不被空闲回收', () {
+    test('有视图时跳过回收，视图断开后照常回收', () {
+      fakeAsync((async) {
+        late PooledWorkspaceSession s;
+        pool.create().then((v) => s = v);
+        async.flushMicrotasks();
+
+        s.addViewer();
+        expect(s.hasViewers, isTrue);
+        s.lastUsedAt = DateTime.now().subtract(
+          kSessionIdleTimeout + const Duration(minutes: 1),
+        );
+        async.elapse(const Duration(minutes: 1, seconds: 1));
+        async.flushMicrotasks();
+        expect(s.alive, isTrue, reason: '有视图接入不应被回收');
+
+        s.removeViewer();
+        expect(s.hasViewers, isFalse);
+        // removeViewer 重新计时：刚断开不立刻回收。
+        async.elapse(const Duration(minutes: 1));
+        async.flushMicrotasks();
+        expect(s.alive, isTrue, reason: '断开视图后应重新计时');
+
+        s.lastUsedAt = DateTime.now().subtract(
+          kSessionIdleTimeout + const Duration(minutes: 1),
+        );
+        async.elapse(const Duration(minutes: 1));
+        async.flushMicrotasks();
+        expect(s.alive, isFalse, reason: '无视图且空闲超时应被回收');
+      });
+    });
+
+    test('removeViewer 不会减到负数', () async {
+      final s = await pool.create();
+      s.removeViewer();
+      expect(s.hasViewers, isFalse);
+      s.addViewer();
+      expect(s.hasViewers, isTrue);
+    });
+  });
+  group('会话 ID 与跨工作区标记', () {
+    test('管理器分配的会话 ID 带启动标识（s1-xxx），不同启动不撞号', () async {
+      final m1 = WorkspaceSessionPoolManager();
+      final s = await m1.poolFor(backend).create();
+      expect(s.id, matches(RegExp(r'^s1-[a-z0-9]{3}$')));
+      // 不传 name 时 name 与 id 一致。
+      expect(s.name, s.id);
+    });
+
+    test('markWaitingInputAll 传 workspaceId 只标记该工作区的同名会话', () async {
+      final manager = WorkspaceSessionPoolManager();
+      final a = await manager
+          .poolFor(backend, workspaceId: 'ws-a')
+          .create(name: 'build');
+      final b = await manager
+          .poolFor(backend, workspaceId: 'ws-b')
+          .create(name: 'build');
+      final futureA = a.exec('make');
+      final futureB = b.exec('make');
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        manager.markWaitingInputAll(sessionRef: 'build', workspaceId: 'ws-b'),
+        1,
+      );
+      expect((await futureB).waitingInput, isTrue);
+      expect(a.busy, isTrue);
+      a.markWaitingInput();
+      await futureA;
+    });
+  });
+  group('工作区生命周期：配置变化重建 / 上限分开 / 移除关闭', () {
+    Future<void> settle() async {
+      for (var i = 0; i < 5; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }
+
+    String key({String root = '/a', String? conn}) => workspaceConfigKey(
+      backendType: 'ssh',
+      root: root,
+      connectionId: conn ?? 'c1',
+      scope: 'project',
+    );
+
+    test('配置指纹不变：复用同一个池，改名只更新展示名', () async {
+      final m = WorkspaceSessionPoolManager();
+      final p1 = m.poolFor(
+        backend,
+        workspaceId: 'ws',
+        workspaceLabel: '旧名',
+        configKey: key(),
+      );
+      final s = await p1.create();
+      final p2 = m.poolFor(
+        backend,
+        workspaceId: 'ws',
+        workspaceLabel: '新名',
+        configKey: key(),
+      );
+      expect(identical(p1, p2), isTrue);
+      expect(p2.workspaceLabel, '新名');
+      expect(s.alive, isTrue);
+    });
+
+    test('根目录 / 连接变了：关掉旧池会话并重建', () async {
+      final m = WorkspaceSessionPoolManager();
+      final p1 = m.poolFor(backend, workspaceId: 'ws', configKey: key());
+      final a = await p1.create();
+      final b = await p1.create(owner: SessionOwner.user);
+      final p2 = m.poolFor(
+        backend,
+        workspaceId: 'ws',
+        configKey: key(root: '/b'),
+      );
+      await settle();
+      expect(identical(p1, p2), isFalse);
+      expect(a.alive, isFalse);
+      expect(b.alive, isFalse);
+      expect(m.find(a.id), isNull);
+      expect(m.allSessions(), isEmpty);
+
+      final p3 = m.poolFor(
+        backend,
+        workspaceId: 'ws',
+        configKey: key(root: '/b', conn: 'c2'),
+      );
+      expect(identical(p2, p3), isFalse);
+    });
+
+    test('后端实例换了（SSH 连接改绑）：即使不传指纹也重建', () async {
+      final m = WorkspaceSessionPoolManager();
+      final p1 = m.poolFor(backend, workspaceId: 'ws');
+      final s = await p1.create();
+      final other = _FakeExecBackend();
+      final p2 = m.poolFor(other, workspaceId: 'ws');
+      await settle();
+      expect(identical(p1, p2), isFalse);
+      expect(s.alive, isFalse);
+      expect(identical(p2.backend, other), isTrue);
+    });
+
+    test('旧池未记录指纹（null）时不因指纹误判重建', () async {
+      final m = WorkspaceSessionPoolManager();
+      final p1 = m.poolFor(backend, workspaceId: 'ws');
+      final p2 = m.poolFor(backend, workspaceId: 'ws', configKey: key());
+      expect(identical(p1, p2), isTrue);
+    });
+
+    test('会话数量不设上限', () async {
+      for (var i = 0; i < 10; i++) {
+        await pool.create();
+        await pool.create(owner: SessionOwner.user);
+      }
+      expect(pool.list(), hasLength(20));
+    });
+
+    test('closeWorkspace 关掉该工作区全部会话，不影响其他工作区', () async {
+      final m = WorkspaceSessionPoolManager();
+      final a1 = await m.poolFor(backend, workspaceId: 'ws-a').create();
+      final a2 = await m
+          .poolFor(backend, workspaceId: 'ws-a')
+          .create(owner: SessionOwner.user);
+      final b1 = await m.poolFor(backend, workspaceId: 'ws-b').create();
+      var notified = 0;
+      m.addListener(() => notified++);
+      await m.closeWorkspace('ws-a');
+      expect(a1.alive, isFalse);
+      expect(a2.alive, isFalse);
+      expect(b1.alive, isTrue);
+      expect(m.allSessions().map((s) => s.id), [b1.id]);
+      expect(notified, greaterThan(0));
+      // 再关一次 / 关不存在的工作区：无副作用。
+      await m.closeWorkspace('ws-a');
+      await m.closeWorkspace('nope');
+    });
+
+    test('closeWorkspace 让后台等哨兵的 exec 收尾，不悬挂', () async {
+      final m = WorkspaceSessionPoolManager();
+      final s = await m.poolFor(backend, workspaceId: 'ws').create();
+      await s.exec('sleep 999', timeout: const Duration(milliseconds: 20));
+      expect(s.busy, isTrue);
+      await m.closeWorkspace('ws');
+      await settle();
+      expect(s.alive, isFalse);
+    });
+  });
+  test('currentCommand：执行期间记录命令原文，结束后清空', () async {
+    final session = await pool.create();
+    final shell = backend.shells.single;
+    expect(session.currentCommand, isNull);
+    final future = session.exec('npm run build');
+    await Future<void>.delayed(Duration.zero);
+    expect(session.currentCommand, 'npm run build');
+    final nonce = _nonceOf(shell);
+    shell.emit('ok\n__AETHER_DONE_${nonce}_0__\n');
+    await future;
+    expect(session.currentCommand, isNull);
+  });
+
+  test('currentCommand：超时后仍在跑时保留，哨兵回来才清空', () async {
+    final session = await pool.create();
+    final shell = backend.shells.single;
+    await session.exec('sleep 999', timeout: const Duration(milliseconds: 20));
+    expect(session.currentCommand, 'sleep 999');
+    shell.emit('\n__AETHER_DONE_${_nonceOf(shell)}_0__\n');
+    await Future<void>.delayed(Duration.zero);
+    expect(session.currentCommand, isNull);
   });
 }

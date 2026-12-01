@@ -54,11 +54,13 @@ class ChatPage extends ConsumerWidget {
     );
 
     // Tag the performance monitor with the streaming state so jank during a
-    // streaming response is attributed correctly. No-op while the monitor is off.
-    ref.listen(
+    // streaming response is attributed correctly. Fires immediately because the
+    // router resets page context on entering /chat, and an unchanged value
+    // would never re-report.
+    final streamingNow = ref.watch(
       chatControllerProvider.select((s) => s.value?.isStreaming ?? false),
-      (_, streaming) => PerfMonitor.instance.setStreaming(streaming),
     );
+    PerfMonitor.instance.setStreaming(streamingNow);
 
     // The sidebar is hosted by [SidebarHost] (not `Scaffold.drawer`) so its
     // display style can switch between overlay and push (侧边栏显示方式); the

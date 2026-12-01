@@ -18,11 +18,13 @@ import 'package:aetherlink_flutter/features/agent/application/engine/agent_cance
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_engine.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_event_store.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_stream.dart';
+import 'package:aetherlink_flutter/features/agent/application/engine/compaction/agent_microcompact.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_event.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_hooks.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_profile.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_task.dart';
-import 'package:aetherlink_flutter/shared/services/streaming_keepalive_service.dart';
+import 'package:aetherlink_flutter/shared/services/mobile_background.dart';
+import 'package:aetherlink_flutter/features/agent/application/engine/agent_live_text.dart';
 
 export 'package:aetherlink_flutter/app/di/agent_checkpoint_access.dart'
     show AgentRollbackResult, RollbackFileChange, RollbackFileKind;
@@ -57,6 +59,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     onBackgroundChildStarted: (taskId, token) {
       _tokens[taskId] = token;
       state = {...state, taskId};
+      _startBackgroundTask(taskId);
     },
     onBackgroundChildFinished: (taskId) {
       _tokens.remove(taskId);
@@ -64,9 +67,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
         for (final id in state)
           if (id != taskId) id,
       };
-      if (state.isEmpty) {
-        unawaited(StreamingKeepAliveService.release('agent'));
-      }
+      _finishBackgroundTask(taskId);
     },
   );
 
@@ -312,6 +313,10 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     _run(updated);
   }
 
+  /// 该检查点是否正在后台补写快照（区分「快照中」与「快照中断」）。
+  bool isSnapshotting(String checkpointEventId) =>
+      _checkpoints.isSnapshotting(checkpointEventId);
+
   /// 回滚到检查点：详见 [AgentCheckpointService.rollbackToCheckpoint]。
   Future<AgentRollbackResult?> rollbackToCheckpoint(
     AgentTask task,
@@ -383,7 +388,39 @@ class AgentTaskRunner extends _$AgentTaskRunner {
   Future<void> revokeCompaction(String taskId, CompactionEvent event) =>
       _manualCompact.revokeCompaction(taskId, event);
 
+  /// 手动清理指定工具调用的输出（只影响进模型的上下文视图，事件流原文
+  /// 保留）：落一条带机器标记的状态行，下一轮请求起生效。
+  Future<void> clearToolOutputs(
+    String taskId,
+    List<String> toolCallIds, {
+    int freedTokens = 0,
+  }) async {
+    if (toolCallIds.isEmpty) return;
+    final freed = freedTokens > 0
+        ? '，约释放 ${(freedTokens / 1000).toStringAsFixed(1)}K tokens'
+        : '';
+    await _store().appendStatusChange(
+      taskId,
+      '已手动清理 ${toolCallIds.length} 条工具输出$freed\n'
+      '${manualClearMarker(toolCallIds)}',
+    );
+  }
+
+  /// 恢复手动清理过的工具输出。
+  Future<void> restoreToolOutputs(String taskId, List<String> toolCallIds) async {
+    if (toolCallIds.isEmpty) return;
+    await _store().appendStatusChange(
+      taskId,
+      '已恢复 ${toolCallIds.length} 条手动清理的工具输出\n'
+      '${manualRestoreMarker(toolCallIds)}',
+    );
+  }
+
   void forceStop(String taskId) => _tokens[taskId]?.requestCancel();
+
+  /// 只打断当前正在执行的工具（终端命令收到 Ctrl-C），循环本身继续，
+  /// 模型拿到「被中断」的工具结果后自行决定下一步。焦点 tab 的「中断」。
+  void interruptTool(String taskId) => _tokens[taskId]?.requestToolInterrupt();
 
   /// 从设置组装引擎预算：上下文窗口取侧栏设置，压缩开关/阈值取
   /// 压缩设置页；主任务与 subagent 共用同一来源，任务启动时一次性
@@ -448,15 +485,9 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     final token = AgentCancellationToken();
     _tokens[task.id] = token;
     state = {...state, task.id};
-    // 前台服务保活（初稿 §5.5 P1）：切后台任务继续跑，常驻通知展示运行中。
-    // 每个任务启动都 acquire（幂等）：上次启动失败时这里是重试点。
-    unawaited(
-      StreamingKeepAliveService.acquire(
-        'agent',
-        title: '智能体任务运行中…',
-        text: 'AetherLink 在后台继续执行任务，需要授权时会通知你',
-      ),
-    );
+    // 后台执行（初稿 §5.5 P1）：登记到原生后台运行时，有活跃任务才持锁跑
+    // 前台服务，切后台/息屏任务继续跑。
+    _startBackgroundTask(task.id, title: task.title);
 
     // 档案已删的孤儿话题兜底：空专长 + 全工具组，任务仍可继续。
     final profile =
@@ -496,10 +527,16 @@ class AgentTaskRunner extends _$AgentTaskRunner {
       budget: _budgetFromSettings(),
       subagents: _subagents,
       toolStream: ref.read(agentToolStreamProvider.notifier),
+      liveText: ref.read(agentLiveTextProvider.notifier),
       stopGuard: runtime.stopGuard,
       hookStopSignal: runtime.hookStopSignal,
-      onTurnStart: () =>
-          unawaited(runtime.lifecycleHooks(AgentHookEvent.turnStart)),
+      onTurnStart: () {
+        MobileBackgroundCoordinator.instance.update(
+          _backgroundTaskId(task.id),
+          phase: BackgroundTaskPhase.requesting,
+        );
+        unawaited(runtime.lifecycleHooks(AgentHookEvent.turnStart));
+      },
       onTurnEnd: () =>
           unawaited(runtime.lifecycleHooks(AgentHookEvent.turnEnd)),
       onTaskEnd: () =>
@@ -510,6 +547,10 @@ class AgentTaskRunner extends _$AgentTaskRunner {
       onNotification: (message, type) =>
           unawaited(runtime.notificationHooks(message, notificationType: type)),
       onPreCompact: () {
+        MobileBackgroundCoordinator.instance.update(
+          _backgroundTaskId(task.id),
+          phase: BackgroundTaskPhase.compacting,
+        );
         // 事件流实况行：安全点压缩开始（LLM 摘要中不可取消）。
         ref
             .read(agentCompactionProgressProvider.notifier)
@@ -529,6 +570,8 @@ class AgentTaskRunner extends _$AgentTaskRunner {
       onCompactionFailed: () =>
           ref.read(agentCompactionProgressProvider.notifier).finish(task.id),
       manualCompactSignal: () => _manualCompact.consumeSignal(task.id),
+      // 快照与 LLM 首轮并行，只在第一次写操作前等它落地。
+      beforeMutatingTool: () => _checkpoints.awaitPendingSnapshot(task.id),
     );
     // fileChanged hooks 的工作区文件 watcher：与本次运行同生命周期
     // （无配置时 start 内部不订阅）。
@@ -544,9 +587,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
         for (final id in state)
           if (id != task.id) id,
       };
-      if (state.isEmpty) {
-        unawaited(StreamingKeepAliveService.release('agent'));
-      }
+      _finishBackgroundTask(task.id);
       final userSwitch = _pendingUserModeSwitch.remove(task.id);
       if (userSwitch != null) {
         // 用户运行中手动切模式：引擎已在安全点退出（通常 paused），
@@ -570,6 +611,60 @@ class AgentTaskRunner extends _$AgentTaskRunner {
         }
       }
     });
+  }
+
+  static String _backgroundTaskId(String taskId) => 'agent:$taskId';
+
+  void _startBackgroundTask(String taskId, {String? title}) {
+    final name =
+        title ??
+        ref
+            .read(agentTasksProvider)
+            .where((t) => t.id == taskId)
+            .firstOrNull
+            ?.title;
+    unawaited(
+      MobileBackgroundCoordinator.instance.start(
+        id: _backgroundTaskId(taskId),
+        conversationId: _backgroundTaskId(taskId),
+        title: name == null || name.isEmpty ? '智能体任务' : name,
+        cancel: () async => forceStop(taskId),
+      ),
+    );
+  }
+
+  void _finishBackgroundTask(String taskId) {
+    final status = ref
+        .read(agentTasksProvider)
+        .where((t) => t.id == taskId)
+        .firstOrNull
+        ?.status;
+    unawaited(
+      MobileBackgroundCoordinator.instance.finish(
+        _backgroundTaskId(taskId),
+        switch (status) {
+          AgentTaskStatus.failed => BackgroundTaskOutcome.failed,
+          AgentTaskStatus.cancelled ||
+          AgentTaskStatus.paused => BackgroundTaskOutcome.cancelled,
+          _ => BackgroundTaskOutcome.completed,
+        },
+      ),
+    );
+  }
+
+  /// 任务写回同时把阶段/token 同步给后台通知（未登记的任务 id 是空操作）。
+  void _reportBackgroundProgress(AgentTask task) {
+    final phase = switch (task.status) {
+      AgentTaskStatus.running => BackgroundTaskPhase.generating,
+      AgentTaskStatus.waitingApproval => BackgroundTaskPhase.waitingApproval,
+      _ => null,
+    };
+    if (phase == null) return;
+    MobileBackgroundCoordinator.instance.update(
+      _backgroundTaskId(task.id),
+      phase: phase,
+      tokens: task.tokenCount,
+    );
   }
 
   /// 某个任务的 hooks 时间线通道：运行中文案落一条状态事件，
@@ -608,8 +703,10 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     }
   }
 
-  Future<void> _applyTask(AgentTask task) =>
-      ref.read(agentTasksProvider.notifier).apply(task);
+  Future<void> _applyTask(AgentTask task) {
+    _reportBackgroundProgress(task);
+    return ref.read(agentTasksProvider.notifier).apply(task);
+  }
 }
 
 class _ProviderTaskGateway implements AgentTaskGateway {

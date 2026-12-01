@@ -372,7 +372,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
         'required': ['url'],
@@ -401,7 +401,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
       },
@@ -419,7 +419,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
       },
@@ -441,7 +441,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
         'required': ['target'],
@@ -470,7 +470,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
         'required': ['target', 'text'],
@@ -496,7 +496,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
         'required': ['target', 'value'],
@@ -526,7 +526,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
       },
@@ -564,10 +564,55 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
         'required': ['script'],
+      },
+    ),
+    McpToolDefinition(
+      name: 'browser_press',
+      description:
+          '在内置浏览器中按键（Enter/Escape/Tab/ArrowDown/Backspace 或单字符）。'
+          'target 可选（@N / role:角色:名称 / CSS），缺省作用于当前焦点元素。'
+          '常用于：输入后按 Enter 搜索、Escape 关闭弹窗、下拉框用方向键选择。'
+          '合成键盘事件，个别站点可能不响应，此时改用 browser_click。',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'key': {'type': 'string', 'description': '按键名，如 Enter / Escape / Tab / ArrowDown / a'},
+          'target': {'type': 'string', 'description': '可选目标元素：@N / role:角色:名称 / CSS'},
+          'session': {
+            'type': 'string',
+            'description':
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
+          },
+        },
+        'required': ['key'],
+      },
+    ),
+    McpToolDefinition(
+      name: 'browser_scroll',
+      description:
+          '滚动内置浏览器页面（或 target 所在的可滚动容器），用于加载懒加载/'
+          '无限滚动内容、让视口外元素出现。滚动后需要定位元素时重新 '
+          'browser_snapshot_dom。',
+      inputSchema: {
+        'type': 'object',
+        'properties': {
+          'direction': {
+            'type': 'string',
+            'enum': ['up', 'down', 'left', 'right'],
+            'default': 'down',
+          },
+          'amount': {'type': 'integer', 'description': '滚动像素（默认 600，范围 50-5000）', 'default': 600},
+          'target': {'type': 'string', 'description': '可选：在该元素所在的滚动容器内滚动（@N / CSS）'},
+          'session': {
+            'type': 'string',
+            'description':
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
+          },
+        },
       },
     ),
     McpToolDefinition(
@@ -575,9 +620,9 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
       description:
           '把内置浏览器会话交给用户主导（登录、验证码、滑块等 agent 无法'
           '完成的环节）。用户在「浏览共驾」页面直接看到并操作同一个'
-          '页面（同登录态）；交接只切换主导标记，不硬拦工具调用，但'
-          '用户操作期间尽量不要动该会话，完成后用 browser_take_over '
-          '标记收回并重新快照。',
+          '页面（同登录态）。交出后智能体暂停：在用户点「交回给智能体」'
+          '之前只能观察（read/snapshot），导航/交互会被拒绝。用户交回后用 '
+          'browser_take_over 确认并重新快照。',
       inputSchema: {
         'type': 'object',
         'properties': {
@@ -585,7 +630,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
       },
@@ -593,16 +638,16 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
     McpToolDefinition(
       name: 'browser_take_over',
       description:
-          '收回内置浏览器会话的主导权标记（宽松共驾，不限制用户继续'
-          '查看）。收回后页面可能已被用户操作过，旧 @N 编号不可信，'
-          '应先 browser_snapshot_dom 重新了解页面状态。',
+          '确认浏览器会话的控制权已回到智能体。控制权只能由用户在共驾页'
+          '交回；用户未交回时本工具返回错误，请继续等待。确认后页面可能'
+          '已被用户操作过，旧 @N 编号不可信，应先 browser_snapshot_dom。',
       inputSchema: {
         'type': 'object',
         'properties': {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
       },
@@ -630,7 +675,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'session': {
             'type': 'string',
             'description':
-                '可选会话标识：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 default',
+                '可选会话标识（仅在本对话内有效）：不同 id 使用独立浏览器窗口（登录态/cookie 全局共享），缺省为 main',
           },
         },
       },
@@ -1365,15 +1410,18 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
     McpToolDefinition(
       name: 'terminal_execute',
       description:
-          '在长驻终端会话里执行一条 shell 命令，返回输出和退出码。默认复用同一个持久会话'
-          '（像 IDE 终端：cd、环境变量、venv 等状态跨命令保留）。'
-          '需要独立环境或并行多个任务时传 session 参数（会话名字）：存在就在该会话里执行，'
-          '不存在自动新建，无需单独的创建步骤。'
+          '在长驻终端会话里执行一条 shell 命令，返回输出和退出码。默认在与用户共用的'
+          '同一个终端里执行（cd、环境变量、venv 等状态跨命令保留）。'
+          '该终端里上一条命令还没结束（超时 / 等输入 / 全屏程序）时，本条命令不会执行也'
+          '不会另开终端，而是返回错误：先用 terminal_session 的 output 等待、write 回答'
+          '或 interrupt 中断，再重新执行。'
+          '构建 / 安装 / 测试套件 / 开发服务器等长任务传 background=true：在独立的后台'
+          '会话里运行并立即返回 sessionId，不占用共用终端。'
+          '确实需要另一个独立 shell 时传 session 参数（会话名字），不存在会自动新建。'
           '默认目标是内置终端（应用内 Alpine Linux 沙箱）；传 workspace 参数可在'
           ' SSH / Termux 工作区的远端 shell 里执行。'
           '超时不杀命令——命令继续在会话里跑，可用 terminal_session action=output 回看。'
-          '明确的长任务（构建/下载/测试套件）可传 background=true 立即返回，'
-          '用 action=output 轮询进度（传上次返回的 cursor 作 since 只取新增输出）。'
+          '后台任务用 action=output 轮询进度（传上次返回的 cursor 作 since 只取新增输出）。'
           '不要用本工具启动 vim / top 等全屏交互程序；优先用非交互参数'
           '（-y / --yes / --no-edit / git -c core.pager=cat 等），避免命令停下来等输入。'
           '结果 waitingInput=true 表示命令疑似在等交互输入（未结束）：看 stdout 尾部'

@@ -1,9 +1,10 @@
+import 'package:aetherlink_perf/aetherlink_perf.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'package:aetherlink_flutter/app/di/markdown_access.dart';
 import 'package:aetherlink_flutter/app/di/message_selection_access.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_compaction_progress.dart';
+import 'package:aetherlink_flutter/features/agent/application/agent_providers.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_task_runner.dart';
 import 'package:aetherlink_flutter/features/agent/application/timeline_blocks.dart';
 import 'package:aetherlink_flutter/features/agent/application/timeline_view.dart';
@@ -17,7 +18,10 @@ import 'package:aetherlink_flutter/features/agent/presentation/mobile/event_stre
 import 'package:aetherlink_flutter/features/agent/presentation/mobile/widgets/agent_followup_panel.dart';
 import 'package:aetherlink_flutter/features/agent/presentation/mobile/widgets/agent_input_bar.dart';
 import 'package:aetherlink_flutter/shared/widgets/auto_scroll_controller.dart';
+import 'package:aetherlink_flutter/shared/widgets/list_scroll_state.dart';
 import 'package:aetherlink_flutter/shared/widgets/no_implicit_scroll_physics.dart';
+import 'package:aetherlink_flutter/shared/widgets/llm_retry_notice.dart';
+import 'package:aetherlink_flutter/shared/services/llm_auto_retry.dart';
 
 /// 左页：事件流主视图（UI 稿 §4.1）——计划纪要条 + 时间线 + 底部输入区。
 ///
@@ -26,9 +30,9 @@ import 'package:aetherlink_flutter/shared/widgets/no_implicit_scroll_physics.dar
 /// 阈值内自动恢复。显式回底意图——进入页面、切换任务、用户发送——走
 /// [AutoScrollController.pinToBottom]；解除跟随时右下角浮「回到最新」按钮。
 class EventStreamPage extends ConsumerStatefulWidget {
-  const EventStreamPage({required this.task, super.key});
+  const EventStreamPage({required this.taskId, super.key});
 
-  final AgentTask task;
+  final String taskId;
 
   @override
   ConsumerState<EventStreamPage> createState() => _EventStreamPageState();
@@ -42,8 +46,44 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
   /// 「回到最新」按钮可见性（解除跟随时显示），随滚动通知刷新。
   bool _showJumpToLatest = false;
 
+  /// 行组件缓存：块键 → (块内事件实例, 已建好的行组件)。事件实例未变
+  /// （DAO 对未变行复用同一实例）就返回同一个 Widget 实例，Flutter 对
+  /// identical 的子组件直接跳过重建——时间线有任何 delta 时只有真正变了
+  /// 的那几行重建，而不是视口内所有行。
+  final Map<String, (List<AgentEvent>, Widget)> _rowCache = {};
+
+  Widget _rowFor(String key, TimelineBlock block) {
+    final events = switch (block) {
+      final SingleBlock b => [b.event],
+      final SegmentBlock b => b.events,
+    };
+    final cached = _rowCache[key];
+    if (cached != null && _sameEvents(cached.$1, events)) return cached.$2;
+    final row = switch (block) {
+      final SegmentBlock b => WorkSegmentTile(block: b, taskId: widget.taskId),
+      final SingleBlock b => AgentEventTile(
+        event: b.event,
+        taskId: widget.taskId,
+      ),
+    };
+    _rowCache[key] = (events, row);
+    return row;
+  }
+
+  static bool _sameEvents(List<AgentEvent> a, List<AgentEvent> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!identical(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
   /// 上次键盘 inset，用于换算滚动补偿（与聊天页 bottomReserve 同一机制）。
   double _lastKeyboardInset = 0;
+
+  /// 挂载时的路由：卸载若是因为切走路由，路由监听已重置过页面上下文，
+  /// 这里再重置会抹掉新页面刚上报的值。
+  String? _perfRoute;
 
   @override
   void initState() {
@@ -52,6 +92,7 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
       scrollController: _scrollController,
       isEnabled: () => true,
     );
+    _perfRoute = PerfMonitor.instance.context.route;
     // 进入页面钉到底部（最新事件）。
     _autoScroll.pinToBottom();
   }
@@ -59,13 +100,21 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
   @override
   void didUpdateWidget(covariant EventStreamPage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.task.id != oldWidget.task.id) _autoScroll.pinToBottom();
+    if (widget.taskId != oldWidget.taskId) {
+      _rowCache.clear();
+      PerfMonitor.instance.resetPageContext();
+      _autoScroll.pinToBottom();
+    }
   }
 
   @override
   void dispose() {
     _autoScroll.dispose();
     _scrollController.dispose();
+    if (PerfMonitor.instance.context.route == _perfRoute) {
+      PerfMonitor.instance.resetPageContext();
+    }
+    resetHostScrolling();
     super.dispose();
   }
 
@@ -80,11 +129,19 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
   Widget build(BuildContext context) {
     // 用户发送或智能体提问 → 显式回底，确保交互卡立即进入视口。
     ref.listen(
-      agentTimelineProvider(widget.task.id).select((v) => v.userInputCount),
+      agentTimelineProvider(widget.taskId).select((v) => v.userInputCount),
       (prev, next) {
         if (prev != null && next > prev) _autoScroll.pinToBottom();
       },
     );
+
+    final perfTags = ref.watch(
+      agentTimelineProvider(widget.taskId)
+          .select((v) => (v.blocks.length, v.hasLiveEvent)),
+    );
+    PerfMonitor.instance
+      ..setMessages(perfTags.$1)
+      ..setStreaming(perfTags.$2);
 
     // 键盘弹出/收起时 Scaffold 会缩放 body（adjustResize），普通列表锚点在
     // 顶部，视口底部内容会被键盘盖住。这里按 inset 变化量做同帧滚动补偿
@@ -97,20 +154,40 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
 
     // 时间线推导（块/计划/等待指示）全部来自按任务缓存的增量折叠，
     // 每个事件 delta 只重算尾部未收尾段。
-    final timeline = ref.watch(agentTimelineProvider(widget.task.id));
+    final timeline = ref.watch(agentTimelineProvider(widget.taskId));
     final plan = timeline.latestPlan;
     final blocks = timeline.blocks;
-    final showWorking = widget.task.status == AgentTaskStatus.running &&
-        !timeline.hasLiveEvent;
+    // 只取状态/模式：轮数、token 等高频写回不应重建整条时间线。
+    final (status, mode) = ref.watch(
+      agentTaskProvider(widget.taskId).select((t) => (t?.status, t?.mode)),
+    );
+    final showWorking =
+        status == AgentTaskStatus.running && !timeline.hasLiveEvent;
     // Plan 模式收尾（方案已出完）→ 事件流末尾出「方案已就绪」卡，
     // 一键转 Code 继续执行（设计初稿 §七）。
-    final showPlanReady = widget.task.mode == AgentSessionMode.plan &&
-        widget.task.status == AgentTaskStatus.done;
+    final showPlanReady =
+        mode == AgentSessionMode.plan && status == AgentTaskStatus.done;
     final trailing = (showWorking ? 1 : 0) + (showPlanReady ? 1 : 0);
+    // 行身份：块按事件 id 定键。工作段收拢 / 新事件插入时下标整体平移，
+    // 不定键的话 Flutter 按下标复用 State，展开态 / 选区 / 延迟物化会
+    // 「串」到相邻行上；findChildIndexCallback 让挪了位的行找回原 State。
+    final keys = [for (final b in blocks) _blockKey(b)];
+    final indexOfKey = <String, int>{
+      for (var i = 0; i < keys.length; i++) keys[i]: i,
+      if (trailing > 0) _kTrailingKey: blocks.length,
+    };
+    // 已不在时间线里的行（段收拢后被合并的单块等）出缓存，防无界增长。
+    if (_rowCache.length > keys.length + 32) {
+      _rowCache.removeWhere((k, _) => !indexOfKey.containsKey(k));
+    }
 
     return Column(
       children: [
-        if (plan != null) PlanPanel(task: widget.task, plan: plan),
+        if (plan != null)
+          _TaskBuilder(
+            taskId: widget.taskId,
+            builder: (task) => PlanPanel(task: task, plan: plan),
+          ),
         Expanded(
           child: Stack(
             children: [
@@ -122,11 +199,7 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
                     MessageSelectionArea.clearOutside(event.position),
                 child: NotificationListener<ScrollNotification>(
                   onNotification: (n) {
-                    if (n is ScrollStartNotification) {
-                      DeferredContentScheduler.instance.setScrolling(true);
-                    } else if (n is ScrollEndNotification) {
-                      DeferredContentScheduler.instance.setScrolling(false);
-                    }
+                    reportHostScrolling(n);
                     _syncJumpButton();
                     return false;
                   },
@@ -136,9 +209,20 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
                     physics: const NoImplicitScrollPhysics(),
                     padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
                     itemCount: blocks.length + trailing,
-                    itemBuilder: (context, i) => i >= blocks.length
+                    findChildIndexCallback: (key) => key is ValueKey<String>
+                        ? indexOfKey[key.value]
+                        : null,
+                    itemBuilder: (context, i) => KeyedSubtree(
+                      key: ValueKey<String>(
+                        i >= blocks.length ? _kTrailingKey : keys[i],
+                      ),
+                      child: i >= blocks.length
                         ? (showPlanReady
-                            ? PlanReadyCard(task: widget.task)
+                            ? _TaskBuilder(
+                                taskId: widget.taskId,
+                                watchKey: (t) => (t.status, t.mode),
+                                builder: (task) => PlanReadyCard(task: task),
+                              )
                             : WorkingIndicatorTile(
                                 label: plan?.items
                                     .where((it) =>
@@ -147,16 +231,8 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
                                     .firstOrNull
                                     ?.content,
                               ))
-                        : switch (blocks[i]) {
-                            final SegmentBlock b => WorkSegmentTile(
-                                block: b,
-                                taskId: widget.task.id,
-                              ),
-                            final SingleBlock b => AgentEventTile(
-                                event: b.event,
-                                taskId: widget.task.id,
-                              ),
-                          },
+                        : _rowFor(keys[i], blocks[i]),
+                    ),
                   ),
                 ),
               ),
@@ -174,11 +250,67 @@ class _EventStreamPageState extends ConsumerState<EventStreamPage> {
             ],
           ),
         ),
-        _CompactionProgressBanner(taskId: widget.task.id),
-        AgentFollowupPanel(task: widget.task),
-        AgentInputBar(task: widget.task),
+        _CompactionProgressBanner(taskId: widget.taskId),
+        // 模型请求自动重试等待中：「网络中断，N 秒后重试（1/3）」。
+        LlmRetryNotice(
+          retryKey: agentLlmRetryKey(widget.taskId),
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+        ),
+        _TaskBuilder(
+          taskId: widget.taskId,
+          watchKey: (t) => t.status,
+          builder: (task) => AgentFollowupPanel(task: task),
+        ),
+        _TaskBuilder(
+          taskId: widget.taskId,
+          watchKey: (t) => (t.status, t.mode, t.workspaceId),
+          builder: (task) => AgentInputBar(task: task),
+        ),
       ],
     );
+  }
+}
+
+/// 列表尾部（工作中指示 / 方案已就绪卡）的固定键。
+const String _kTrailingKey = '__trailing__';
+
+/// 时间线块的稳定键：单事件按事件 id；工作段按段首事件 id（段首在段
+/// 收尾前后不变），加前缀避免与同一事件的单块键冲突。
+String _blockKey(TimelineBlock block) => switch (block) {
+  final SingleBlock b => 'e:${b.event.id}',
+  final SegmentBlock b => 's:${b.events.first.id}',
+};
+
+/// 需要完整任务对象的子件各自订阅，任务字段刷新只重建它们自己。
+///
+/// [watchKey] 给出时只在这些字段变化时重建（轮数 / token / 耗时 / 摘要
+/// 等运行中高频写回的字段不再重建输入栏等子件），构建时读取最新任务。
+/// 子件里的操作回调须在触发时自己读最新任务，不能缓存这里传入的快照
+/// 去 copyWith 写回（否则会用旧的轮数 / token 覆盖）。
+class _TaskBuilder extends ConsumerWidget {
+  const _TaskBuilder({
+    required this.taskId,
+    required this.builder,
+    this.watchKey,
+  });
+
+  final String taskId;
+  final Widget Function(AgentTask task) builder;
+  final Object? Function(AgentTask task)? watchKey;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final key = watchKey;
+    final AgentTask? task;
+    if (key == null) {
+      task = ref.watch(agentTaskProvider(taskId));
+    } else {
+      final present = ref.watch(
+        agentTaskProvider(taskId).select((t) => t == null ? null : (key(t),)),
+      );
+      task = present == null ? null : ref.read(agentTaskProvider(taskId));
+    }
+    return task == null ? const SizedBox.shrink() : builder(task);
   }
 }
 

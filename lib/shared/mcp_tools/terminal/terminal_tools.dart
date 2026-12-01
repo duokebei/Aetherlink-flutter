@@ -189,9 +189,13 @@ class _ExecTarget {
     required this.label,
     this.defaultCwd,
     this.workspaceId,
+    this.configKey,
     this.environment = const {},
     this.greeting,
   });
+
+  /// 工作区后端配置指纹（见 workspaceConfigKey），内置终端默认目标为 null。
+  final String? configKey;
 
   final WorkspaceBackend backend;
 
@@ -232,6 +236,13 @@ Future<_ExecTarget> _resolveTarget(Ref ref, Map<String, Object?> args) async {
       label: workspace.name,
       defaultCwd: workspace.root,
       workspaceId: workspace.id,
+      configKey: workspaceConfigKey(
+        backendType: workspace.backendType.name,
+        root: workspace.root,
+        connectionId: workspace.connectionId,
+        scope: workspace.scope.name,
+        isolatedHome: workspace.isolatedHome,
+      ),
       greeting: workspace.backendType == WorkspaceBackendType.prootLocal
           ? buildProotGreeting(name: workspace.name, root: workspace.root)
           : null,
@@ -301,14 +312,28 @@ Future<McpToolResult> _execute(
       optionalString(args, 'session') ?? optionalString(args, 'session_id');
   final PooledWorkspaceSession session;
   if (sessionRef != null) {
-    session =
-        _findSession(
-          manager,
-          sessionRef,
-          workspaceId: await _scopedWorkspaceId(ref, args),
-          scopeStrict: true,
-        ) ??
-        await _createNamedSession(ref, args, sessionRef);
+    final found = _findSession(
+      manager,
+      sessionRef,
+      workspaceId: await _scopedWorkspaceId(ref, args),
+      scopeStrict: true,
+    );
+    // 形如自动 ID（s2 / s2-k3f）却查不到：多半是 App 重启或会话已被回收，
+    // 旧会话的 cwd / 环境都没了。明确报错，不静默以同名新建一个「假」旧会话。
+    if (found == null && _kAutoSessionId.hasMatch(sessionRef)) {
+      return fileEditorError(
+        '会话 $sessionRef 已不存在（App 重启、空闲回收或已关闭），之前的 cd / '
+        '环境变量已丢失。请不传 session 使用默认会话，或传一个新的会话名字，'
+        '并重新进入所需目录。',
+      );
+    }
+    session = found ?? await _createNamedSession(ref, args, sessionRef);
+  } else if (args['background'] == true) {
+    // 后台长任务：独立会话，跑完前不占用共用终端（之后可用返回的
+    // sessionId 查看输出 / 中断 / 关闭）。
+    final name =
+        '$kBackgroundSessionPrefix${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
+    session = await _createNamedSession(ref, args, name);
   } else {
     final target = await _resolveTarget(ref, args);
     session = await manager
@@ -316,6 +341,7 @@ Future<McpToolResult> _execute(
           target.backend,
           workspaceLabel: target.label,
           workspaceId: target.workspaceId,
+          configKey: target.configKey,
         )
         .acquireDefault(
           workingDirectory: target.defaultCwd,
@@ -356,10 +382,10 @@ Future<McpToolResult> _execute(
     if (result.background) 'background': true,
     if (result.background)
       'hint':
-          '命令已在后台提交到会话里跑（会话在其结束前保持占用）：用 '
-          'terminal_session action=output 查看进度（busy=false 且 '
-          'lastExitCode 非空即已结束）；需要并行执行其他命令请传新的 '
-          'session 名字。'
+          '命令已在独立的后台会话 ${session.id} 里运行，共用终端不受影响，'
+          '可以继续执行其他命令。用 terminal_session action=output '
+          'session_id=${session.id} 查看进度（busy=false 且 lastExitCode 非空即'
+          '已结束），不再需要时 action=close 关掉它。'
     else if (result.fullScreen)
       'hint':
           '前台是全屏交互程序（vim / less / htop / nano 等），它不会自己退出，'
@@ -382,8 +408,8 @@ Future<McpToolResult> _execute(
           '${session.id}）。下一步：用 terminal_session action=output 看输出'
           '尾部——还在正常推进就继续等；尾部像提示（含无回显的密码提示、'
           '空白静默）按等输入处理（action=write 或询问用户）；无进展或跑飞就 '
-          'action=interrupt，不响应再 action=close。不要对该会话重复提交命令'
-          '（会被拒绝），并行执行请传新的 session 名字。'
+          'action=interrupt，不响应再 action=close。它结束前新命令会被拒绝'
+          '（不会另开终端）；长任务下次请用 background=true。'
     else if (result.canceled)
       'hint': '命令被用户中断（已向会话发 Ctrl-C），会话仍可继续使用。',
     'stdout': _clipExecOutput(result.output),
@@ -395,6 +421,9 @@ Future<McpToolResult> _execute(
           'PTY 合流：stderr 已合并在 stdout 里；需要分流时传 split_stderr=true（仅适合非交互命令）。',
   });
 }
+
+/// 会话池自动分配的会话 ID 形态（旧版 `s2`，现版 `s2-k3f`）。
+final RegExp _kAutoSessionId = RegExp(r'^s\d+(-[a-z0-9]+)?$');
 
 /// 按 ID 或名称查会话（名称重名时取最近使用的一个）。
 ///
@@ -449,6 +478,7 @@ Future<PooledWorkspaceSession> _createNamedSession(
         target.backend,
         workspaceLabel: target.label,
         workspaceId: target.workspaceId,
+        configKey: target.configKey,
       )
       .create(
         name: name,

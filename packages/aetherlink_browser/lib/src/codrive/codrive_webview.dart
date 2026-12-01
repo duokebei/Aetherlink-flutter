@@ -8,12 +8,24 @@ import '../session/browser_session.dart';
 /// 原生 WebView（同页面、同登录态、同 JS 状态）。keepAlive 保证退出
 /// 共驾页后原生 WebView 不销毁，agent 工具继续可用。
 class CoDriveWebView extends StatefulWidget {
-  const CoDriveWebView({super.key, required this.session, this.onUrlChanged});
+  const CoDriveWebView({
+    super.key,
+    required this.session,
+    this.onUrlChanged,
+    this.onProgress,
+    this.onTitleChanged,
+  });
 
   /// 要可见化的会话（必须是 headless 实现）。
   final HeadlessBrowserSession session;
 
   final ValueChanged<String>? onUrlChanged;
+
+  /// 加载进度 0~1（地址栏进度条用）。
+  final ValueChanged<double>? onProgress;
+
+  /// 页面标题变化。
+  final ValueChanged<String?>? onTitleChanged;
 
   @override
   State<CoDriveWebView> createState() => _CoDriveWebViewState();
@@ -28,14 +40,34 @@ class _CoDriveWebViewState extends State<CoDriveWebView> {
       // 由同一个 keepAlive 复挂原生 WebView。
       headlessWebView: session.headlessWebView,
       keepAlive: session.keepAlive,
+      webViewEnvironment: session.environment,
+      initialSettings: session.viewSettings,
       onWebViewCreated: session.attachVisible,
-      // 与 headless 同一套导航门控 / URL 安全复检，agent 工具的
-      // 加载判定在可见挂载下继续成立。
-      onLoadStart: (controller, url) =>
-          session.notifyLoadStart(url?.toString()),
-      onLoadStop: (controller, url) => session.notifyLoadStop(url?.toString()),
-      shouldOverrideUrlLoading: (controller, action) =>
-          session.policeNavigation(action),
+      // 与 headless 完全同一套回调：导航门控、SSRF 复检、对话框、
+      // 新窗口、崩溃处理，转可见后都不能丢。
+      onLoadStart: (controller, url) {
+        session.handleLoadStart(controller, url);
+      },
+      onLoadStop: (controller, url) {
+        session.handleLoadStop(controller, url);
+      },
+      shouldOverrideUrlLoading: session.handleNavigation,
+      onCreateWindow: session.handleCreateWindow,
+      onCloseWindow: session.handleCloseWindow,
+      onDownloadStartRequest: session.handleDownload,
+      onJsAlert: session.handleJsAlert,
+      onJsConfirm: session.handleJsConfirm,
+      onJsPrompt: session.handleJsPrompt,
+      onRenderProcessGone: session.handleRenderProcessGone,
+      onRenderProcessUnresponsive: session.handleRenderProcessUnresponsive,
+      onWebContentProcessDidTerminate:
+          session.handleWebContentProcessTerminated,
+      onProgressChanged: (controller, progress) =>
+          widget.onProgress?.call(progress / 100.0),
+      onTitleChanged: (controller, title) {
+        session.noteTitle(title);
+        widget.onTitleChanged?.call(title);
+      },
       onUpdateVisitedHistory: (controller, url, isReload) {
         final s = url?.toString();
         if (s != null) widget.onUrlChanged?.call(s);

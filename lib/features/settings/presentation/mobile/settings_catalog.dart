@@ -77,6 +77,12 @@ const List<SettingGroupData> kSettingsGroups = <SettingGroupData>[
         description: '消息发送和通知设置',
         route: AppRouter.behaviorPath,
       ),
+      SettingItemData(
+        icon: LucideIcons.activity,
+        title: '后台执行',
+        description: '切后台/息屏继续生成、完成通知与悬浮窗',
+        route: AppRouter.backgroundExecutionPath,
+      ),
     ],
   ),
   SettingGroupData(
@@ -162,6 +168,12 @@ const List<SettingGroupData> kSettingsGroups = <SettingGroupData>[
         title: '知识库设置',
         description: '管理知识库配置和嵌入模型',
         route: AppRouter.knowledgeBasePath,
+      ),
+      SettingItemData(
+        icon: LucideIcons.bookMarked,
+        title: '世界书',
+        description: '关键词触发的设定注入，兼容 SillyTavern 世界书',
+        route: AppRouter.worldBookPath,
       ),
       SettingItemData(
         icon: LucideIcons.database,

@@ -75,6 +75,7 @@ import 'package:aetherlink_flutter/shared/mcp_tools/settings/tool_auth_policy.da
 import 'package:aetherlink_flutter/shared/mcp_tools/skill_read_tool.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/stdio/stdio_mcp_connection_manager.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/terminal/terminal_tools.dart';
+import 'package:aetherlink_flutter/shared/services/llm_auto_retry.dart';
 
 part 'agent_runtime_access.g.dart';
 
@@ -245,6 +246,7 @@ Future<AgentContextBreakdown> agentContextBreakdown(
     toolDefinitions: definitions,
     messages: _replayMessages(events, contextTokens: task.contextTokens),
     apiContextTokens: task.contextTokens,
+    manuallyClearedIds: manuallyClearedToolIds(events),
   );
 }
 
@@ -695,10 +697,16 @@ class _GatewayAgentLlmClient implements AgentLlmClient {
     var promptTokens = 0;
     var finishReason = '';
     try {
+      // 自动重试（对齐 kelivo）：首个数据块之前的网络断开 / 5xx / 限流等
+      // 退避重发，最多 kLlmMaxRetries 次；已收到数据后的错误原样抛出。
+      for (var attempt = 0; ; attempt++) {
+      var received = false;
+      try {
       await for (final chunk in gateway.streamChat(
         request,
         cancelToken: llmCancel,
       )) {
+        received = true;
         switch (chunk) {
           case LlmTextDelta(:final text):
             buffer.write(text);
@@ -753,12 +761,31 @@ class _GatewayAgentLlmClient implements AgentLlmClient {
             if (reason != null) finishReason = reason;
         }
       }
-    } on Object {
-      // 用户暂停/终止：取消中断流属预期，保留已产出的部分文本。
-      if (llmCancel.isCancelled) {
-        return AgentLlmTurn(text: buffer.toString());
+      break;
+      } on Object catch (error) {
+        // 用户暂停/终止：取消中断流属预期，保留已产出的部分文本。
+        if (llmCancel.isCancelled) {
+          return AgentLlmTurn(text: buffer.toString());
+        }
+        if (received ||
+            attempt >= kLlmMaxRetries ||
+            !shouldRetryLlmError(error)) {
+          rethrow;
+        }
+        final delay = llmRetryDelay(attempt);
+        final retries = ref.read(llmRetryStatusProvider.notifier);
+        final retryKey = agentLlmRetryKey(context.task.id);
+        retries.begin(retryKey, attempt, delay, error);
+        try {
+          await llmRetryWait(delay, cancelled: llmCancel.whenCancelled);
+        } finally {
+          retries.clear(retryKey);
+        }
+        if (llmCancel.isCancelled) {
+          return AgentLlmTurn(text: buffer.toString());
+        }
       }
-      rethrow;
+      }
     } finally {
       cancel?.removeListener(onCancelSignal);
     }
@@ -857,7 +884,10 @@ class _GatewayAgentLlmClient implements AgentLlmClient {
         ref,
         task.workspaceId.isNotEmpty ? task.workspaceId : _profile.workspaceId,
       ),
-      ...await _customSubagentsSection(ref),
+      ...await _customSubagentsSection(
+        ref,
+        task.workspaceId.isNotEmpty ? task.workspaceId : _profile.workspaceId,
+      ),
     ].join('\n');
   }
 
@@ -915,13 +945,18 @@ class _GatewayAgentLlmClient implements AgentLlmClient {
 
   /// 自定义子代理档案清单（工作区 .aetherlink/agents / .cursor/agents 的
   /// markdown 定义）：spawn_subagent 的 type 可填档案名按需委派。
-  Future<List<String>> _customSubagentsSection(Ref ref) async {
+  /// [workspaceId] 取任务当前绑定的工作区（话题切换工作区后跟着变），
+  /// 与 spawn_subagent 实际加载档案的工作区一致。
+  Future<List<String>> _customSubagentsSection(
+    Ref ref,
+    String? workspaceId,
+  ) async {
     if (!_catalog.current.hasTool(kToolSpawnSubagent)) {
       return const [];
     }
     List<AgentSubagentProfile> profiles;
     try {
-      profiles = await loadCustomSubagentProfiles(ref, _profile.workspaceId);
+      profiles = await loadCustomSubagentProfiles(ref, workspaceId);
     } catch (_) {
       return const [];
     }
@@ -937,14 +972,19 @@ class _GatewayAgentLlmClient implements AgentLlmClient {
   }
 
   /// [5 项目指令]：任务绑定工作区（缺省取档案绑定/当前工作区）
-  /// 根目录的 AGENTS.md。
+  /// 根目录的 AGENTS.md。任务 / 档案绑定了工作区但它已被移除时跳过该层，
+  /// 不回退到当前工作区——否则会把另一个项目的指令注入给智能体。
   Future<String?> _projectInstructions(Ref ref, AgentTask task) async {
     try {
       final workspaces = await loadWorkspaces(ref);
       if (workspaces.isEmpty) return null;
-      final bound =
-          workspaces.where((w) => w.id == task.workspaceId).firstOrNull ??
-          workspaces.where((w) => w.id == _profile.workspaceId).firstOrNull;
+      final boundId = task.workspaceId.isNotEmpty
+          ? task.workspaceId
+          : (_profile.workspaceId ?? '');
+      final bound = boundId.isEmpty
+          ? null
+          : workspaces.where((w) => w.id == boundId).firstOrNull;
+      if (boundId.isNotEmpty && bound == null) return null;
       final workspace =
           bound ?? ref.read(currentWorkspaceProvider) ?? workspaces.first;
       final backend = ref.read(workspaceBackendProvider(workspace));
@@ -1148,10 +1188,18 @@ List<LlmMessage> _replayMessages(
             ),
           );
         }
-      case ReasoningEvent() ||
-          PlanUpdateEvent() ||
-          CheckpointEvent() ||
-          StatusChangeEvent():
+      case StatusChangeEvent():
+        // 回滚等操作留给模型的提示（状态行本身不进上下文）。
+        final note = modelNoteOf(event.description);
+        if (note != null) {
+          messages.add(
+            LlmMessage(
+              role: MessageRole.user,
+              content: '<system-reminder>$note</system-reminder>',
+            ),
+          );
+        }
+      case ReasoningEvent() || PlanUpdateEvent() || CheckpointEvent():
         break;
     }
   }
@@ -1384,11 +1432,16 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
         detail: '工具参数不是合法 JSON：$e',
       );
     }
-    if (_boundWorkspaceId != null &&
-        (route is TerminalToolRoute || route is FileEditorToolRoute) &&
-        (args['workspace'] == null ||
-            args['workspace'].toString().trim().isEmpty)) {
-      args = {...args, 'workspace': _boundWorkspaceId};
+    // 任务绑定工作区硬隔离：终端/文件工具一律锚定**当前**绑定工作区，
+    // 覆盖模型显式传入的 workspace。话题切换工作区（A→B）后，历史上下文里
+    // 残留的 `workspace: A` / A 的会话 ID 会让模型继续在 A 的终端里执行，
+    // 而工作台终端 tab 只显示 B 的会话——两边错位。强制覆盖后 A 的会话 ID
+    // 在 B 池内查不到，会按名字在 B 里新建，行为与工作台一致。
+    final bound = _boundWorkspaceId;
+    if (bound != null &&
+        bound.isNotEmpty &&
+        (route is TerminalToolRoute || route is FileEditorToolRoute)) {
+      args = {...args, 'workspace': bound};
     }
 
     // 协作取消 → runTool 的 cancelSignal（terminal_execute 可被中途打断）。
@@ -1464,6 +1517,7 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
         overflowPath: spilled.path,
         imagePath: result.imagePath,
         imageMimeType: result.imageMimeType,
+        previewPath: result.previewPath,
       );
     } on Object catch (e) {
       return AgentToolResult(ok: false, summary: '执行异常 ✗', detail: '$e');
@@ -1624,7 +1678,11 @@ class _PolicyApprovalGate implements ApprovalGate {
     var args = _decodeArgs(call.argsJson);
     // 与执行器一致：缺省 workspace 参数按任务绑定工作区评估（执行时
     // 也会注入同一缺省，审批与实际执行目标不错位）。
+    // 与执行器一致：绑定工作区时强制覆盖 workspace（见 execute 注释）。
     if ((route is TerminalToolRoute || route is FileEditorToolRoute) &&
+        task.workspaceId.isNotEmpty) {
+      args = {...args, 'workspace': task.workspaceId};
+    } else if ((route is TerminalToolRoute || route is FileEditorToolRoute) &&
         (args['workspace'] == null ||
             args['workspace'].toString().trim().isEmpty)) {
       args = {...args, 'workspace': task.workspaceId};

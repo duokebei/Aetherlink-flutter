@@ -9,9 +9,11 @@ import 'package:go_router/go_router.dart';
 
 import 'package:aetherlink_flutter/app/di/app_main_mode.dart';
 import 'package:aetherlink_flutter/app/di/behavior_settings_access.dart';
+import 'package:aetherlink_flutter/app/di/mobile_background_access.dart';
 import 'package:aetherlink_flutter/app/router/app_router.dart';
 import 'package:aetherlink_flutter/app/theme/app_theme.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/browser/browser_tool.dart';
+import 'package:aetherlink_flutter/shared/services/mobile_background.dart';
 import 'package:aetherlink_flutter/shared/utils/haptics.dart';
 import 'package:aetherlink_flutter/shared/widgets/ime_editing_panel_support.dart';
 import 'package:aetherlink_flutter/features/settings/application/font_settings_controller.dart';
@@ -19,6 +21,7 @@ import 'package:aetherlink_flutter/features/settings/application/font_size_contr
 import 'package:aetherlink_flutter/features/settings/application/dev_tools_button_controller.dart';
 import 'package:aetherlink_flutter/features/settings/application/dev_tools_button_position_controller.dart';
 import 'package:aetherlink_flutter/features/settings/application/display_refresh_rate_controller.dart';
+import 'package:aetherlink_flutter/features/settings/application/mobile_background_settings_controller.dart';
 import 'package:aetherlink_flutter/features/buddy/application/buddy_overlay_controller.dart';
 import 'package:aetherlink_flutter/features/buddy/presentation/buddy_floating_pet.dart';
 import 'package:aetherlink_flutter/features/settings/application/perf_monitor_controller.dart';
@@ -27,6 +30,8 @@ import 'package:aetherlink_flutter/features/settings/domain/app_theme_mode.dart'
 import 'package:aetherlink_flutter/features/theming/application/theme_controller.dart';
 import 'package:aetherlink_flutter/features/voice/application/tts_controller.dart';
 import 'package:aetherlink_flutter/features/welcome/application/onboarding_controller.dart';
+import 'package:aetherlink_flutter/features/terminal/application/terminal_keep_alive.dart';
+import 'package:aetherlink_flutter/features/workspace/application/workspace_session_pool.dart';
 
 /// Root application widget (composition root).
 ///
@@ -55,6 +60,51 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
   /// (mirrors the web's `previousPageRef`). Defaults to the chat home.
   String _lastNonDevToolsPath = AppRouter.chatPath;
 
+  /// 悬浮按钮的导航正在进行（防止连点时重复 push / pop）。
+  bool _devToolsNavigating = false;
+
+  /// 当前最上层页面的地址（含 push 上来的页面）。`routeInformationProvider`
+  /// 只在 go / 浏览器地址变化时更新，push 的页面不一定反映出来，所以用
+  /// `router.state`（最上层路由的状态）。
+  Uri _topUri(GoRouter router) {
+    try {
+      return router.state.uri;
+    } on Object {
+      return router.routeInformationProvider.value.uri;
+    }
+  }
+
+  bool _isDevTools(Uri uri) => uri.path == AppRouter.devToolsPath;
+
+  /// 悬浮按钮：不在开发者工具 → 打开；在开发者工具 → 回到打开前的页面。
+  Future<void> _toggleDevTools(GoRouter router) async {
+    if (_devToolsNavigating) return;
+    _devToolsNavigating = true;
+    try {
+      // 收起键盘，关掉当前页面上的弹窗 / 底部面板 / 菜单（它们不是路由页面，
+      // 留着会挡在开发者工具上面，或者被下面的 pop 误关）。
+      FocusManager.instance.primaryFocus?.unfocus();
+      router.routerDelegate.navigatorKey.currentState?.popUntil(
+        (route) => route is! PopupRoute,
+      );
+      if (_isDevTools(_topUri(router))) {
+        if (router.canPop()) {
+          router.pop();
+        } else {
+          // 直接从地址 / 冷启动进到开发者工具，下面没有页面：回到记下的页面。
+          router.go(_lastNonDevToolsPath);
+        }
+      } else {
+        _lastNonDevToolsPath = _topUri(router).toString();
+        unawaited(router.push(AppRouter.devToolsPath));
+      }
+    } finally {
+      // 等这一帧的页面切换开始后再允许下一次点击。
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      _devToolsNavigating = false;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -75,10 +125,77 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
     // death on the platform side).
     ref.read(displayRefreshRateControllerProvider);
     WidgetsBinding.instance.addObserver(this);
+    MobileBackgroundCoordinator.instance.batteryPromptRequests.addListener(
+      _showBatteryPrompt,
+    );
+    // 终端后台保持运行（设置开关，默认关）：跟随会话池 busy 与设置变化。
+    TerminalKeepAlive.instance.attach(
+      ref.read(workspaceSessionPoolManagerProvider),
+    );
+    unawaited(
+      MobileBackgroundCoordinator.instance.configure(
+        ref.read(mobileBackgroundSettingsControllerProvider),
+      ),
+    );
+  }
+
+  /// 后台任务启动时发现未豁免电池优化：说明锁屏后 Doze 会断网，引导加白名单。
+  Future<void> _showBatteryPrompt() async {
+    final context = _router?.routerDelegate.navigatorKey.currentContext;
+    if (context == null || !mounted) return;
+    final coordinator = MobileBackgroundCoordinator.instance;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('允许后台不受电池优化限制'),
+        content: const Text(
+          '任务已在后台运行。但系统开启了电池优化：锁屏一段时间后手机进入省电'
+          '休眠，会断开网络，任务会卡住或报网络错误。\n\n'
+          '建议允许本应用「不受电池优化限制」；小米、OPPO、vivo、华为等手机还需'
+          '在厂商设置里允许后台运行 / 自启动。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop('never'),
+            child: const Text('不再提醒'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop('vendor'),
+            child: const Text('厂商设置'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop('battery'),
+            child: const Text('去允许'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    switch (choice) {
+      case 'battery':
+        unawaited(coordinator.requestPermission('battery'));
+      case 'vendor':
+        unawaited(coordinator.openSettings('autostart'));
+      case 'never':
+        ref
+            .read(mobileBackgroundSettingsControllerProvider.notifier)
+            .setBatteryPromptDismissed(true);
+    }
+  }
+
+  Future<void> _openBackgroundConversation(String conversationId) async {
+    final path = await ref.read(backgroundConversationOpenerProvider)(
+      conversationId,
+    );
+    if (!mounted) return;
+    _router?.go(path);
   }
 
   @override
   void dispose() {
+    MobileBackgroundCoordinator.instance.batteryPromptRequests.removeListener(
+      _showBatteryPrompt,
+    );
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -110,7 +227,17 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
     // Start/stop the performance monitor as the 显示性能监控 flag flips (incl. the
     // hydrated value resolving from storage). Both calls are idempotent.
     ref.listen(perfMonitorControllerProvider, (_, next) {
-      next ? PerfMonitor.instance.start() : PerfMonitor.instance.stop();
+      if (!next) {
+        PerfMonitor.instance.stop();
+        return;
+      }
+      PerfMonitor.instance.start();
+      final router = _router;
+      if (router != null) {
+        PerfMonitor.instance.setRoute(
+          router.routeInformationProvider.value.uri.path,
+        );
+      }
     });
     final perfEnabled = ref.watch(perfMonitorControllerProvider);
     final devToolsButtonEnabled = ref.watch(devToolsButtonControllerProvider);
@@ -128,6 +255,14 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
     final appFontFamily = ref.watch(appFontFamilyProvider);
     final lightTheme = AppTheme.light(spec, appFontFamily: appFontFamily);
     final darkTheme = AppTheme.dark(spec, appFontFamily: appFontFamily);
+    ref.listen(mobileBackgroundSettingsControllerProvider, (_, next) {
+      unawaited(
+        MobileBackgroundCoordinator.instance.configure(
+          next,
+          overlayProgressColor: lightTheme.colorScheme.primary,
+        ),
+      );
+    });
     final themeMode = switch (mode) {
       AppThemeMode.system => ThemeMode.system,
       AppThemeMode.light => ThemeMode.light,
@@ -150,12 +285,23 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
         startAtAgent: mainMode.value == AppMainMode.agent,
       );
       // Feed the active route to the performance monitor so jank events can be
-      // attributed to a screen (e.g. "/chat"). setRoute is a no-op while the
-      // monitor is stopped, so this is harmless when the overlay is off.
+      // attributed to a screen (e.g. "/chat"). Only the context is updated
+      // while the monitor is stopped, so this is harmless when the overlay is off.
       final provider = _router!.routeInformationProvider;
-      void report() => PerfMonitor.instance.setRoute(provider.value.uri.path);
+      String? lastPath;
+      void report() {
+        final path = provider.value.uri.path;
+        if (path != lastPath) {
+          lastPath = path;
+          PerfMonitor.instance.resetPageContext();
+        }
+        PerfMonitor.instance.setRoute(path);
+      }
       provider.addListener(report);
       report();
+      MobileBackgroundCoordinator.instance.setConversationOpener(
+        (id) => unawaited(_openBackgroundConversation(id)),
+      );
     }
     final router = _router;
     if (router == null) {
@@ -200,15 +346,17 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
               data: MediaQuery.of(
                 context,
               ).copyWith(textScaler: TextScaler.linear(textScale)),
-              child: Builder(
-                builder: (context) {
-                  // Recomputed on every navigation (the router rebuilds this
-                  // subtree): drives the button's green "on DevTools" state and
-                  // remembers the page to return to.
-                  final currentPath =
-                      router.routeInformationProvider.value.uri.path;
-                  final onDevTools = currentPath == AppRouter.devToolsPath;
-                  if (!onDevTools) _lastNonDevToolsPath = currentPath;
+              // `MaterialApp.builder` 不会因为页面切换而重新执行，必须监听路由
+              // 委托，否则按钮颜色、宠物悬浮窗的显隐都停在旧页面的状态。
+              child: ListenableBuilder(
+                listenable: router.routerDelegate,
+                builder: (context, _) {
+                  final currentUri = _topUri(router);
+                  final currentPath = currentUri.path;
+                  final onDevTools = _isDevTools(currentUri);
+                  // 记下最近一个非开发者工具页面（含参数），直接从别处进到开发
+                  // 者工具、下面又没有页面可退时回到这里。
+                  if (!onDevTools) _lastNonDevToolsPath = currentUri.toString();
                   final buddyOverlayEnabled = ref
                       .watch(buddyOverlayControllerProvider)
                       .enabled;
@@ -224,21 +372,8 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
                       onPositionChanged: (pos) => ref
                           .read(devToolsButtonPositionProvider.notifier)
                           .set(pos),
-                      // Tap toggles: open DevTools, or return to the previous
-                      // page when already there (no route stacking on repeat
-                      // taps).
-                      onPressed: () {
-                        if (router.routeInformationProvider.value.uri.path ==
-                            AppRouter.devToolsPath) {
-                          if (router.canPop()) {
-                            router.pop();
-                          } else {
-                            router.go(_lastNonDevToolsPath);
-                          }
-                        } else {
-                          router.push(AppRouter.devToolsPath);
-                        }
-                      },
+                      // 点一下打开开发者工具，再点一下回到打开前的页面。
+                      onPressed: () => unawaited(_toggleDevTools(router)),
                       child: PerfOverlayHost(
                         enabled: perfEnabled,
                         child: child ?? const SizedBox.shrink(),

@@ -7,6 +7,7 @@ import 'package:aetherlink_flutter/features/agent/application/engine/agent_llm_c
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_subagent.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_subagent_batch.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_executor.dart';
+import 'package:aetherlink_flutter/features/agent/application/engine/agent_live_text.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_stream.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/approval_gate.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/compaction/agent_context_overflow.dart';
@@ -58,6 +59,7 @@ class AgentEngine {
     required this.budget,
     this.subagents,
     this.toolStream,
+    this.liveText,
     this.stopGuard,
     this.hookStopSignal,
     this.onTurnStart,
@@ -69,6 +71,7 @@ class AgentEngine {
     this.onPostCompact,
     this.onCompactionFailed,
     this.manualCompactSignal,
+    this.beforeMutatingTool,
   });
 
   final AgentLlmClient llm;
@@ -83,6 +86,9 @@ class AgentEngine {
 
   /// 工具参数流式生成的实时通道（纯内存）；null = 不做实时预览。
   final AgentToolStreamSink? toolStream;
+
+  /// 流式思考 / 正文的实时通道（纯内存）；null = UI 靠落库刷新。
+  final AgentLiveTextSink? liveText;
 
   /// 收尾校验（stop hook）：返回 null 放行收尾；返回原因则阻止本次
   /// 收尾，原因以用户消息回填继续跑。每次运行最多阻止一次
@@ -126,6 +132,10 @@ class AgentEngine {
   /// 下一个安全点强制压缩一次（忽略触发阈值与熔断，仍走 keep 规则），
   /// 请求可携带用户关注点（升级计划 ⑦）；调用即消费（取后清除）。
   final ManualCompactRequest? Function()? manualCompactSignal;
+
+  /// 执行会改动工作区的工具（非只读）之前等待的闸门：用于等检查点快照
+  /// 落地。只读工具和 LLM 请求不受影响，快照与模型思考并行。
+  final Future<void> Function()? beforeMutatingTool;
 
   /// 收尾防线（正文缺失拦截 + stop hook），状态随引擎实例生灭。
   late final FinishGuards _guards = FinishGuards(stopGuard: stopGuard);
@@ -292,13 +302,19 @@ class AgentEngine {
         );
         onTurnStart?.call();
         final events = await store.getEvents(current.id);
-        final writer = StreamingEventWriter(store, current.id);
+        final writer = StreamingEventWriter(
+          store,
+          current.id,
+          live: liveText,
+        );
         // attempt_completion 的 result 参数边生成边显示（控制工具不走预建事件）。
         final finishStream = FinishResultStreamer(
           store,
           current.id,
           kToolAttemptCompletion,
+          live: toolStream,
         );
+        controlFlow.completionCardLookup = finishStream.cardFor;
         // 工具调用参数一流完就先落「执行中」事件（不等整轮结束），
         // UI 实时看到块；后续执行循环按 id 复用预建事件。
         const engineTools = {
@@ -328,6 +344,14 @@ class AgentEngine {
           AgentToolCallRequest call,
           ToolCallEvent event,
         ) async {
+          final gate = beforeMutatingTool;
+          if (gate != null) {
+            var readOnly = false;
+            try {
+              readOnly = tools.isConcurrencySafe(call);
+            } catch (_) {}
+            if (!readOnly) await gate();
+          }
           final stopwatch = Stopwatch()..start();
           var timeoutInterruptGen = 0;
           // 超时分级：长命令类工具（终端等）由执行器按调用参数放宽兜底，
@@ -370,6 +394,7 @@ class AgentEngine {
             resultOverflowPath: result.overflowPath,
             imagePath: result.imagePath,
             imageMimeType: result.imageMimeType,
+            previewPath: result.previewPath,
             elapsed: stopwatch.elapsed,
           );
           budget.recordToolResult(ok: result.ok);
@@ -506,6 +531,11 @@ class AgentEngine {
             contextTokensRound: turn.contextTokens > 0
                 ? current.rounds
                 : current.contextTokensRound,
+            contextHistory: appendContextSample(
+              current.contextHistory,
+              current.rounds,
+              turn.contextTokens,
+            ),
             updatedAt: DateTime.now(),
             lastEventSummary: turn.text.isNotEmpty
                 ? turn.text
