@@ -16,6 +16,7 @@ import 'package:aetherlink_flutter/features/agent/application/engine/agent_llm_c
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_subagent.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_executor.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_stream.dart';
+import 'package:aetherlink_flutter/features/agent/domain/agent_checkpoint_models.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_event.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_hooks.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_profile.dart';
@@ -44,6 +45,12 @@ class AgentSubagentRunner implements AgentSubagentLauncher {
     required void Function(String taskId, AgentCancellationToken token)
     onBackgroundChildStarted,
     required void Function(String taskId) onBackgroundChildFinished,
+    Future<void> Function(
+      String parentTaskId,
+      AgentToolCallRequest call,
+      ToolCheckpointScope scope,
+    )?
+    beforeMutatingTool,
   }) : _ref = ref,
        _store = store,
        _gateway = gateway,
@@ -51,7 +58,8 @@ class AgentSubagentRunner implements AgentSubagentLauncher {
        _hookTimelineFor = hookTimelineFor,
        _hookRewakeFor = hookRewakeFor,
        _onBackgroundChildStarted = onBackgroundChildStarted,
-       _onBackgroundChildFinished = onBackgroundChildFinished;
+       _onBackgroundChildFinished = onBackgroundChildFinished,
+       _beforeMutatingTool = beforeMutatingTool;
 
   final Ref _ref;
   final AgentEventStore Function() _store;
@@ -63,6 +71,12 @@ class AgentSubagentRunner implements AgentSubagentLauncher {
   final void Function(String taskId, AgentCancellationToken token)
   _onBackgroundChildStarted;
   final void Function(String taskId) _onBackgroundChildFinished;
+  final Future<void> Function(
+    String parentTaskId,
+    AgentToolCallRequest call,
+    ToolCheckpointScope scope,
+  )?
+  _beforeMutatingTool;
 
   /// 子代理专属提示（系统提示第 3 层）：强调独立上下文 + 结论自包含。
   static const String _kExploreSubagentPrompt =
@@ -420,6 +434,7 @@ class AgentSubagentRunner implements AgentSubagentLauncher {
           enableSubagents: false,
           boundWorkspaceId: child.workspaceId,
           modelOverride: childModel,
+          taskId: child.id,
         );
     runtime.setHookTimeline(_hookTimelineFor(child.id));
     runtime.setHookRewake(_hookRewakeFor(child.id));
@@ -441,6 +456,13 @@ class AgentSubagentRunner implements AgentSubagentLauncher {
       liveText: _ref.read(agentLiveTextProvider.notifier),
       stopGuard: runtime.subagentStopGuard,
       hookStopSignal: runtime.hookStopSignal,
+      beforeMutatingTool:
+          childMode == AgentSessionMode.ask ||
+              _beforeMutatingTool == null ||
+              child.parentTaskId.isEmpty
+          ? null
+          : (call, scope) =>
+                _beforeMutatingTool(child.parentTaskId, call, scope),
     );
     await engine.run(child, childToken);
 

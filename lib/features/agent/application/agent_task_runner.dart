@@ -2,11 +2,12 @@ import 'dart:async';
 
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
-import 'package:aetherlink_flutter/app/di/agent_checkpoint_access.dart';
 import 'package:aetherlink_flutter/app/di/agent_data_access.dart';
 import 'package:aetherlink_flutter/app/di/agent_hooks_access.dart';
 import 'package:aetherlink_flutter/app/di/agent_runtime_access.dart';
+import 'package:aetherlink_flutter/app/di/agent_terminal_access.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_checkpoint_service.dart';
+import 'package:aetherlink_flutter/features/agent/domain/agent_checkpoint_models.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_compaction_progress.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_compaction_settings.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_manual_compact_service.dart';
@@ -26,8 +27,15 @@ import 'package:aetherlink_flutter/features/agent/domain/agent_task.dart';
 import 'package:aetherlink_flutter/shared/services/mobile_background.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_live_text.dart';
 
-export 'package:aetherlink_flutter/app/di/agent_checkpoint_access.dart'
-    show AgentRollbackResult, RollbackFileChange, RollbackFileKind;
+export 'package:aetherlink_flutter/features/agent/domain/agent_checkpoint_models.dart'
+    show
+        AgentRollbackPreview,
+        AgentRollbackResult,
+        CheckpointStats,
+        RollbackFileChange,
+        RollbackFileKind,
+        ToolCheckpointScope,
+        ToolCheckpointScopeKind;
 export 'package:aetherlink_flutter/features/agent/application/agent_checkpoint_service.dart'
     show AgentRollbackMode;
 
@@ -39,6 +47,31 @@ part 'agent_task_runner.g.dart';
 @Riverpod(keepAlive: true)
 class AgentTaskRunner extends _$AgentTaskRunner {
   final Map<String, AgentCancellationToken> _tokens = {};
+
+  // 从用户按下发送到引擎接管之间，Hook、检查点和入库也在使用旧工作区。
+  final Map<String, int> _preparing = {};
+
+  bool isPreparing(String taskId) => _preparing.containsKey(taskId);
+
+  bool _canSubmit(AgentTask task) =>
+      ref.read(agentTasksProvider.notifier).acceptsSubmission(task);
+
+  Future<void> _submit(AgentTask task, Future<void> Function() action) async {
+    if (!_canSubmit(task)) {
+      throw const WorkspaceSessionException('话题已删除或工作区已变化，请重新操作');
+    }
+    _preparing[task.id] = (_preparing[task.id] ?? 0) + 1;
+    try {
+      await action();
+    } finally {
+      final left = _preparing[task.id]! - 1;
+      if (left == 0) {
+        _preparing.remove(task.id);
+      } else {
+        _preparing[task.id] = left;
+      }
+    }
+  }
 
   /// 共享单例：seq 缓存在 store 内，多入口（引擎/插队消息）必须同一份。
   AgentEventStore? _storeInstance;
@@ -68,6 +101,14 @@ class AgentTaskRunner extends _$AgentTaskRunner {
           if (id != taskId) id,
       };
       _finishBackgroundTask(taskId);
+    },
+    beforeMutatingTool: (parentTaskId, call, scope) async {
+      final parent = ref
+          .read(agentTasksProvider)
+          .where((t) => t.id == parentTaskId)
+          .firstOrNull;
+      if (parent == null) return;
+      await _checkpoints.ensureSnapshotForTool(parent, call, scope);
     },
   );
 
@@ -117,9 +158,9 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     String text, {
     required AgentSessionMode mode,
     List<AgentUserAttachment> attachments = const [],
-  }) async {
+  }) => _submit(task, () async {
     final processed = await _promptAfterHooks(task.id, task.workspaceId, text);
-    if (processed == null) return;
+    if (processed == null || !_canSubmit(task)) return;
     final updated = task.copyWith(
       title: _titleFrom(text),
       status: AgentTaskStatus.running,
@@ -129,13 +170,14 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     );
     await ref.read(agentTasksProvider.notifier).apply(updated);
     await _checkpoint(updated, text);
+    if (!_canSubmit(updated)) return;
     await _store().appendUserMessage(
       updated.id,
       processed,
       attachments: attachments,
     );
     _run(updated);
-  }
+  });
 
   /// 无话题选中时发第一条消息：创建任务 + 落用户消息 + 启动引擎。
   Future<AgentTask> startNewTask({
@@ -161,12 +203,14 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     );
     await ref.read(agentTasksProvider.notifier).apply(task);
     final processed = await _promptAfterHooks(task.id, task.workspaceId, text);
+    if (!_canSubmit(task)) return task;
     if (processed == null) {
       final blocked = task.copyWith(status: AgentTaskStatus.draft);
       await ref.read(agentTasksProvider.notifier).apply(blocked);
       return blocked;
     }
     await _checkpoint(task, text);
+    if (!_canSubmit(task)) return task;
     await _store().appendUserMessage(
       task.id,
       processed,
@@ -184,9 +228,9 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     bool queued = false,
     AgentSessionMode? mode,
     List<AgentUserAttachment> attachments = const [],
-  }) async {
+  }) => _submit(task, () async {
     final processed = await _promptAfterHooks(task.id, task.workspaceId, text);
-    if (processed == null) return;
+    if (processed == null || !_canSubmit(task)) return;
     if (!queued && mode != null && mode != task.mode) {
       await _store().appendStatusChange(
         task.id,
@@ -196,6 +240,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     if (!queued) {
       await _checkpoint(task.copyWith(mode: mode), text);
     }
+    if (!_canSubmit(task)) return;
     await _store().appendUserMessage(
       task.id,
       processed,
@@ -212,7 +257,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
       await ref.read(agentTasksProvider.notifier).apply(updated);
       _run(updated);
     }
-  }
+  });
 
   /// 回答 ask_user 提问：校验提问仍是最新待答项，以 replyToQuestionId
   /// 落用户消息并续跑任务。
@@ -226,14 +271,16 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     if (text.isEmpty) throw StateError('回答不能为空');
     final events = await _store().getEvents(task.id);
     final pending = latestPendingUserQuestion(events);
-    if (task.status != AgentTaskStatus.waitingInput ||
+    if (!_canSubmit(task) ||
+        task.status != AgentTaskStatus.waitingInput ||
         pending?.id != question.id) {
       throw StateError('该提问已失效或任务不再等待回答');
     }
 
     final processed = await _promptAfterHooks(task.id, task.workspaceId, text);
-    if (processed == null) return;
+    if (processed == null || !_canSubmit(task)) return;
     await _checkpoint(task, text);
+    if (!_canSubmit(task)) return;
     await _store().appendUserMessage(
       task.id,
       processed,
@@ -262,7 +309,8 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     AgentTask task,
     String text, {
     List<AgentUserAttachment> attachments = const [],
-  }) async {
+  }) => _submit(task, () async {
+    final token = _tokens[task.id];
     await _store().appendUserMessage(
       task.id,
       text,
@@ -270,7 +318,8 @@ class AgentTaskRunner extends _$AgentTaskRunner {
       interrupt: true,
       attachments: attachments,
     );
-    _tokens[task.id]?.requestToolInterrupt();
+    if (!_canSubmit(task) || !identical(token, _tokens[task.id])) return;
+    token?.requestToolInterrupt();
     // waitingApproval 时引擎阻塞在审批挂起，不消费打断标记：
     // 把挂起审批按拒绝回填让循环继续，否则消息会一直排队
     // 等审批卡被处理。
@@ -280,10 +329,10 @@ class AgentTaskRunner extends _$AgentTaskRunner {
           task.id,
           const AgentApprovalDecision(approved: false, reason: '用户打断并发送了新消息'),
         );
-  }
+  });
 
   /// 续跑 paused/waitingInput 的任务（恢复语义 L7：重放上下文接着跑）。
-  Future<void> resume(AgentTask task) async {
+  Future<void> resume(AgentTask task) => _submit(task, () async {
     if (state.contains(task.id)) return;
     final updated = task.copyWith(
       status: AgentTaskStatus.running,
@@ -291,17 +340,18 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     );
     await ref.read(agentTasksProvider.notifier).apply(updated);
     _run(updated);
-  }
+  });
 
   /// Plan→Code 一键转（设计初稿 §七）：方案确认后切 Code 模式，
   /// 注入确认消息并续跑执行（切模式出审计事件）。
-  Future<void> convertPlanToCode(AgentTask task) async {
+  Future<void> convertPlanToCode(AgentTask task) => _submit(task, () async {
     if (state.contains(task.id)) return;
     await _store().appendStatusChange(task.id, '模式切换：plan → code（方案已确认）');
     await _checkpoint(
       task.copyWith(mode: AgentSessionMode.code),
       '方案已确认，转 Code 执行',
     );
+    if (!_canSubmit(task)) return;
     await _store().appendUserMessage(task.id, '方案已确认，请按方案开始执行。');
     final updated = task.copyWith(
       status: AgentTaskStatus.running,
@@ -311,7 +361,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     );
     await ref.read(agentTasksProvider.notifier).apply(updated);
     _run(updated);
-  }
+  });
 
   /// 该检查点是否正在后台补写快照（区分「快照中」与「快照中断」）。
   bool isSnapshotting(String checkpointEventId) =>
@@ -322,20 +372,41 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     AgentTask task,
     CheckpointEvent checkpoint, {
     AgentRollbackMode mode = AgentRollbackMode.filesAndMessages,
-  }) => _checkpoints.rollbackToCheckpoint(task, checkpoint, mode: mode);
+    Map<String, List<String>>? selectedFilesByRepo,
+    bool isPartialFileSelection = false,
+    Future<void>? cancelSignal,
+  }) => _checkpoints.rollbackToCheckpoint(
+    task,
+    checkpoint,
+    mode: mode,
+    selectedFilesByRepo: selectedFilesByRepo,
+    isPartialFileSelection: isPartialFileSelection,
+    cancelSignal: cancelSignal,
+  );
 
-  /// 回滚预览：该检查点 vs 当前工作区会触达的文件清单（不改状态）。
-  Future<List<RollbackFileChange>> previewRollback(
+  /// 回滚预览：该检查点 vs 当前工作区会触达的文件清单、HEAD 偏移与截断信息（不改状态）。
+  Future<AgentRollbackPreview> previewRollback(
     AgentTask task,
-    CheckpointEvent checkpoint,
-  ) => _checkpoints.previewRollback(task, checkpoint);
+    CheckpointEvent checkpoint, {
+    Future<void>? cancelSignal,
+  }) => _checkpoints.previewRollback(
+    task,
+    checkpoint,
+    cancelSignal: cancelSignal,
+  );
 
-  /// 预览面板里单文件的文本 diff（检查点 vs 当前工作区）。
+  /// 预览面板里单文件的文本 diff（检查点 vs 当前工作区，含新增未跟踪文本预览）。
   Future<String> rollbackFileDiff(
     AgentTask task,
     CheckpointEvent checkpoint,
-    RollbackFileChange file,
-  ) => _checkpoints.rollbackFileDiff(task, checkpoint, file);
+    RollbackFileChange file, {
+    Future<void>? cancelSignal,
+  }) => _checkpoints.rollbackFileDiff(
+    task,
+    checkpoint,
+    file,
+    cancelSignal: cancelSignal,
+  );
 
   /// 每条用户消息落地前都落检查点：详见 [AgentCheckpointService.checkpoint]。
   Future<void> _checkpoint(AgentTask task, String text) =>
@@ -347,21 +418,24 @@ class AgentTaskRunner extends _$AgentTaskRunner {
   /// 切入 Plan 时记录 prePlanMode（方案批准退出时恢复），切出 Plan 清标记。
   /// 运行中的任务：引擎持有的任务快照不感知外部模式变更，
   /// 请求引擎在下个安全点暂停，完成后自动以新模式续跑。
-  Future<void> switchMode(AgentTask task, AgentSessionMode newMode) async {
-    if (task.mode == newMode) return;
-    await _store().appendStatusChange(
-      task.id,
-      '模式切换：${task.mode.name} → ${newMode.name}（用户手动）',
-    );
-    if (state.contains(task.id)) {
-      // 运行中：不在这里落模式（引擎暂停时会用旧快照回写覆盖掉），
-      // 挂 pending 由 whenComplete 在引擎退出后落模式并续跑。
-      _pendingUserModeSwitch[task.id] = newMode;
-      _tokens[task.id]?.requestPause();
-      return;
-    }
-    await ref.read(agentTasksProvider.notifier).apply(_withMode(task, newMode));
-  }
+  Future<void> switchMode(AgentTask task, AgentSessionMode newMode) =>
+      _submit(task, () async {
+        if (task.mode == newMode) return;
+        await _store().appendStatusChange(
+          task.id,
+          '模式切换：${task.mode.name} → ${newMode.name}（用户手动）',
+        );
+        if (state.contains(task.id)) {
+          // 运行中：不在这里落模式（引擎暂停时会用旧快照回写覆盖掉），
+          // 挂 pending 由 whenComplete 在引擎退出后落模式并续跑。
+          _pendingUserModeSwitch[task.id] = newMode;
+          _tokens[task.id]?.requestPause();
+          return;
+        }
+        await ref
+            .read(agentTasksProvider.notifier)
+            .apply(_withMode(task, newMode));
+      });
 
   /// 切模式的字段变更：切入 Plan 记 prePlanMode（方案批准退出时恢复），
   /// 切出 Plan 清标记。
@@ -407,7 +481,10 @@ class AgentTaskRunner extends _$AgentTaskRunner {
   }
 
   /// 恢复手动清理过的工具输出。
-  Future<void> restoreToolOutputs(String taskId, List<String> toolCallIds) async {
+  Future<void> restoreToolOutputs(
+    String taskId,
+    List<String> toolCallIds,
+  ) async {
     if (toolCallIds.isEmpty) return;
     await _store().appendStatusChange(
       taskId,
@@ -416,7 +493,10 @@ class AgentTaskRunner extends _$AgentTaskRunner {
     );
   }
 
-  void forceStop(String taskId) => _tokens[taskId]?.requestCancel();
+  void forceStop(String taskId) {
+    _checkpoints.cancelTask(taskId);
+    _tokens[taskId]?.requestCancel();
+  }
 
   /// 只打断当前正在执行的工具（终端命令收到 Ctrl-C），循环本身继续，
   /// 模型拿到「被中断」的工具结果后自行决定下一步。焦点 tab 的「中断」。
@@ -481,7 +561,7 @@ class AgentTaskRunner extends _$AgentTaskRunner {
   }
 
   Future<void> _run(AgentTask task) async {
-    if (state.contains(task.id)) return;
+    if (state.contains(task.id) || !_canSubmit(task)) return;
     final token = AgentCancellationToken();
     _tokens[task.id] = token;
     state = {...state, task.id};
@@ -508,7 +588,14 @@ class AgentTaskRunner extends _$AgentTaskRunner {
           profile,
           mode: task.mode,
           boundWorkspaceId: task.workspaceId,
+          taskId: task.id,
         );
+    if (!_canSubmit(task)) {
+      _tokens.remove(task.id);
+      state = {...state}..remove(task.id);
+      _finishBackgroundTask(task.id);
+      return;
+    }
     // hooks 运行状态写进任务时间线（阶段 8）：落「运行中」状态行，
     // 完成后原位改写为结果（放行/阻断/转后台…）。
     runtime.setHookTimeline(_hookTimelineFor(task.id));
@@ -570,8 +657,9 @@ class AgentTaskRunner extends _$AgentTaskRunner {
       onCompactionFailed: () =>
           ref.read(agentCompactionProgressProvider.notifier).finish(task.id),
       manualCompactSignal: () => _manualCompact.consumeSignal(task.id),
-      // 快照与 LLM 首轮并行，只在第一次写操作前等它落地。
-      beforeMutatingTool: () => _checkpoints.awaitPendingSnapshot(task.id),
+      // Lazy-on-Mutation：仅在首个本地工作区写工具前按 scope 单仓/全仓按需补拍。
+      beforeMutatingTool: (call, scope) =>
+          _checkpoints.ensureSnapshotForTool(task, call, scope),
     );
     // fileChanged hooks 的工作区文件 watcher：与本次运行同生命周期
     // （无配置时 start 内部不订阅）。

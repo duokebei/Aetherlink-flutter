@@ -17,6 +17,7 @@ import 'package:aetherlink_flutter/shared/domain/api_key_config.dart';
 import 'package:aetherlink_flutter/shared/domain/api_key_manager.dart';
 import 'package:aetherlink_flutter/shared/domain/mcp_server.dart';
 import 'package:aetherlink_flutter/shared/domain/mcp_tool.dart';
+import 'package:aetherlink_flutter/shared/domain/tool_invocation.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/builtin_tool_catalog.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/builtin_tools.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/file_editor/file_editor_tools.dart';
@@ -68,6 +69,8 @@ class ChatToolExecutor {
     String exposedName,
     Map<String, Object?> args, {
     Future<void>? cancelSignal,
+    bool Function()? isCanceled,
+    ToolInvocation? invocation,
     void Function(String chunk)? onOutput,
   }) async {
     switch (route) {
@@ -134,6 +137,8 @@ class ChatToolExecutor {
           route.toolName,
           args,
           cancelSignal: cancelSignal,
+          isCanceled: isCanceled,
+          invocation: invocation,
           onOutput: onOutput,
         );
       case PptxToolRoute():

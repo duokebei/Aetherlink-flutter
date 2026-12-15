@@ -12,6 +12,8 @@ export 'package:aetherlink_flutter/features/workspace/application/workspace_sess
     show
         PooledWorkspaceSession,
         SessionOwner,
+        SessionRecovery,
+        SessionPurpose,
         WorkspaceSessionException,
         WorkspaceSessionPoolManager;
 
@@ -22,25 +24,58 @@ final agentSessionPoolManagerProvider = Provider<WorkspaceSessionPoolManager>(
   (ref) => ref.watch(workspaceSessionPoolManagerProvider),
 );
 
-/// 任务绑定工作区 [workspaceId] 下存活的 AI 会话（任务一律绑定工作区，
-/// 终端工具的会话都锚定该工作区，按 ID 过滤即硬隔离范围内的全部会话）。
+/// 任务绑定工作区的终端可执行能力（区分可执行、纯 SAF 不支持命令执行、工作区已移除）。
+typedef AgentTerminalCapability = ({bool canExec, String? unavailableReason});
+
+final agentTerminalCapabilityProvider = Provider.autoDispose
+    .family<AgentTerminalCapability, String>((ref, workspaceId) {
+      if (workspaceId.isEmpty) {
+        return (canExec: false, unavailableReason: '当前话题尚未绑定工作区，无法使用终端。');
+      }
+      final workspaces = ref.watch(workspaceStoreProvider).value;
+      if (workspaces == null) {
+        return (canExec: true, unavailableReason: null);
+      }
+      final workspace = workspaces
+          .where((w) => w.id == workspaceId)
+          .firstOrNull;
+      if (workspace == null) {
+        return (
+          canExec: false,
+          unavailableReason: '任务绑定的工作区已被移除\n请在侧栏切换工作区后再使用终端',
+        );
+      }
+      final backend = ref.watch(workspaceBackendProvider(workspace));
+      if (!backend.capabilities.canExec) {
+        return (
+          canExec: false,
+          unavailableReason:
+              '当前工作区不支持命令执行（纯 SAF 本地目录）\n请切换到内置终端（PRoot）、SSH 或 Termux 工作区',
+        );
+      }
+      return (canExec: true, unavailableReason: null);
+    });
+
+/// 终端池归智能体会话所有。工作区相同不意味着能看到另一话题的终端。
 List<PooledWorkspaceSession> agentAliveSessions(
   WorkspaceSessionPoolManager manager,
   String workspaceId,
-) => [
-  for (final s in manager.allSessions())
-    if (s.alive && s.workspaceId == workspaceId) s,
-];
+  String taskId,
+) => manager.taskSessions(taskId, workspaceId);
 
-/// 在任务绑定工作区 [workspaceId] 的会话池里手动新建一个会话（chip 展示，
-/// AI 与用户都可用）。后端不支持命令执行或工作区不存在时抛
-/// [WorkspaceSessionException]。
+/// 手动创建的终端与本话题的 AI 共用。
 Future<PooledWorkspaceSession> createAgentTerminalSession(
   WidgetRef ref,
   String workspaceId, {
+  required String taskId,
   String? name,
 }) async {
+  final manager = ref.read(agentSessionPoolManagerProvider);
+  final valid = manager.taskGuard(taskId, workspaceId);
   final workspaces = await ref.read(workspaceStoreProvider.future);
+  if (!ref.context.mounted || !valid()) {
+    throw const WorkspaceSessionException('话题或工作区已变化');
+  }
   final workspace = workspaces.where((w) => w.id == workspaceId).firstOrNull;
   if (workspace == null) {
     throw const WorkspaceSessionException('任务绑定的工作区不存在或已被移除');
@@ -51,10 +86,10 @@ Future<PooledWorkspaceSession> createAgentTerminalSession(
       '该工作区的后端不支持终端（仅内置终端 / SSH / Termux 支持）',
     );
   }
-  return ref
-      .read(workspaceSessionPoolManagerProvider)
+  return manager
       .poolFor(
         backend,
+        taskId: taskId,
         workspaceLabel: workspace.name,
         workspaceId: workspace.id,
         configKey: workspaceConfigKey(
@@ -68,15 +103,26 @@ Future<PooledWorkspaceSession> createAgentTerminalSession(
       .create(
         name: name,
         workingDirectory: workspace.root,
-        environment: {
-          if (workspace.scope == WorkspaceScope.project &&
-              workspace.isolatedHomePath != null)
-            'HOME': workspace.isolatedHomePath!,
-        },
+        isCanceled: () =>
+            !ref.context.mounted ||
+            !valid() ||
+            !(ref
+                    .read(workspaceStoreProvider)
+                    .value
+                    ?.any(
+                      (w) =>
+                          w.id == workspaceId &&
+                          w.root == workspace.root &&
+                          w.connectionId == workspace.connectionId &&
+                          w.scope == workspace.scope &&
+                          w.backendType == workspace.backendType &&
+                          w.isolatedHome == workspace.isolatedHome,
+                    ) ??
+                false),
+        environment: workspaceTerminalEnvironment(workspace, automated: false),
         greeting: workspace.backendType == WorkspaceBackendType.prootLocal
             ? buildProotGreeting(name: workspace.name, root: workspace.root)
             : null,
-        // 用户手动新建：AI 不指定 session 时不会复用它。
         owner: SessionOwner.user,
       );
 }

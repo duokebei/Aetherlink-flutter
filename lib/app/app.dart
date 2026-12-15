@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import 'package:aetherlink_flutter/app/di/agent_browser_access.dart';
 import 'package:aetherlink_flutter/app/di/app_main_mode.dart';
 import 'package:aetherlink_flutter/app/di/behavior_settings_access.dart';
 import 'package:aetherlink_flutter/app/di/mobile_background_access.dart';
@@ -120,6 +121,9 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
     // On MIUI devices binding takes several seconds; starting early ensures
     // the engine is ready by the time the user presses speak.
     ref.read(ttsControllerProvider);
+    // 智能体 ↔ 内置浏览器交接桥：常驻监听控制权变化，用户在浏览器点「交回」
+    // 后自动叫醒所属话题（页面不在前台时也要生效，所以在这里起）。
+    ref.read(agentBrowserHandoffsProvider);
     // Instantiate the 刷新率 controller so the persisted preference is
     // re-asserted to the display on every launch (it does not survive process
     // death on the platform side).
@@ -200,13 +204,10 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
     super.dispose();
   }
 
-  /// 后台策略（浏览器设计稿 §8 M3）：内存吃紧或 App 退出时释放
-  /// 共享无头 WebView（cookies 由 CookieManager 持久，登录态不丢；
-  /// 下次调用懒重建）。普通切后台（paused）不释放，避免打断
-  /// 后台智能体任务正在进行的浏览。
+  /// 内存压力只释放可恢复的后台网页，避免关闭前台页面持有的共享管理器。
   @override
   void didHaveMemoryPressure() {
-    unawaited(disposeSharedBrowserManager());
+    unawaited(releaseBackgroundBrowserSessions());
   }
 
   @override
@@ -297,6 +298,7 @@ class _AetherlinkAppState extends ConsumerState<AetherlinkApp>
         }
         PerfMonitor.instance.setRoute(path);
       }
+
       provider.addListener(report);
       report();
       MobileBackgroundCoordinator.instance.setConversationOpener(

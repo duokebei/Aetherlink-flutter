@@ -24,6 +24,7 @@ import 'package:aetherlink_flutter/features/agent/application/agent_manual_hooks
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_cancellation.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_llm_client.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_executor.dart';
+import 'package:aetherlink_flutter/features/agent/domain/agent_checkpoint_models.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_hooks.dart';
 import 'package:aetherlink_flutter/features/agent/domain/permission_request.dart';
 import 'package:aetherlink_flutter/features/agent/domain/shell_command_patterns.dart';
@@ -134,7 +135,7 @@ Future<({AgentHooksConfig? config, String? root})> loadAgentHooksConfig(
 
 /// preToolUse / postToolUse hooks 的执行器装饰层（Hooks H2）。
 ///
-/// hook 命令经 terminal_execute 跑在绑定工作区的长驻会话里，
+/// hook 命令在绑定工作区的一次性 Shell 中执行，
 /// 退出协议见 [interpretAgentHookExit]：preToolUse 阻断时本次调用
 /// 不执行（阻断原因作为失败结果回给模型）；postToolUse 阻断时
 /// 把反馈追加进工具结果（如格式化/编译报错）。
@@ -602,6 +603,10 @@ class HookedAgentToolExecutor extends AgentToolExecutor {
   }
 
   @override
+  ToolCheckpointScope checkpointScope(AgentToolCallRequest call) =>
+      _inner.checkpointScope(call);
+
+  @override
   Future<AgentToolResult> execute(
     AgentToolCallRequest call,
     AgentCancellationToken cancel,
@@ -636,12 +641,7 @@ class HookedAgentToolExecutor extends AgentToolExecutor {
     // 改用新入参执行；改写事实落时间线告知用户。
     var effectiveCall = call;
     if (preVerdict != null && preVerdict.updatedArgsJson.isNotEmpty) {
-      effectiveCall = AgentToolCallRequest(
-        id: call.id,
-        name: call.name,
-        argsJson: preVerdict.updatedArgsJson,
-        argSummary: call.argSummary,
-      );
+      effectiveCall = call.copyWith(argsJson: preVerdict.updatedArgsJson);
       final sink = timeline;
       if (sink != null) {
         try {
@@ -1065,6 +1065,8 @@ Future<AgentHookResult> _execAgentVerifierHook(
     }
     final effective = effectiveModelFor(current);
     final gateway = ref.read(appLlmGatewayFactoryProvider).forModel(effective);
+    final budget = Duration(seconds: hook.timeoutSeconds);
+    final clock = Stopwatch()..start();
     final tools = <McpToolDefinition>[
       if (workspaceId != null && workspaceId.isNotEmpty)
         const McpToolDefinition(
@@ -1135,10 +1137,15 @@ Future<AgentHookResult> _execAgentVerifierHook(
             final args = decodeToolArgsJson(call.arguments);
             final command = args['command'];
             if (command is String && command.trim().isNotEmpty) {
-              final result = await runTerminalTool(ref, 'terminal_execute', {
-                'command': command,
-                'workspace': workspaceId,
-              });
+              final remaining = budget - clock.elapsed;
+              if (remaining <= Duration.zero)
+                throw TimeoutException('agent hook 超时');
+              final result = await runTerminalHook(
+                ref,
+                command: command,
+                workspaceId: workspaceId,
+                timeout: remaining,
+              );
               resultText = result.text.length > 8000
                   ? result.text.substring(0, 8000)
                   : result.text;
@@ -1340,18 +1347,15 @@ Future<AgentHookResult> _execHookCommand(
         cwd: cwd,
       );
     }
-    // stderr 经临时文件 + 标记行回传（终端后端合流，见
-    // [kAgentHookStderrMarker]）；末尾子 shell 把 hook 退出码透传回来。
-    final result = await runTerminalTool(ref, 'terminal_execute', {
-      'command':
-          '__ahs="\${TMPDIR:-/tmp}/.aether_hook_stderr.\$\$"; '
-          '$exports; printf %s ${_shellQuote(stdinJson)} | '
-          '( ${hook.command} ) 2>"\$__ahs"; __ahc=\$?; '
-          "printf '\\n%s\\n' ${_shellQuote(kAgentHookStderrMarker)}; "
-          'cat "\$__ahs" 2>/dev/null; rm -f "\$__ahs"; ( exit \$__ahc )',
-      'workspace': workspaceId,
-      'timeout_ms': hook.timeoutSeconds * 1000,
-    });
+    final result = await runTerminalHook(
+      ref,
+      command:
+          '$exports; printf %s ${_shellQuote(stdinJson)} | ( ${hook.command} )',
+      splitStderr: true,
+      workspaceId: workspaceId,
+      cwd: cwd,
+      timeout: Duration(seconds: hook.timeoutSeconds),
+    );
     return _interpretTerminalResult(result);
   } catch (e) {
     return AgentHookResult(
@@ -1376,20 +1380,7 @@ AgentHookResult _interpretTerminalResult(McpToolResult result) {
     if (data is! Map<String, dynamic>) {
       return const AgentHookResult(outcome: AgentHookOutcome.failed);
     }
-    if (data['timedOut'] == true || data['canceled'] == true) {
-      return const AgentHookResult(
-        outcome: AgentHookOutcome.failed,
-        message: 'hook 超时/被中断',
-      );
-    }
-    final exitCode = data['exitCode'];
-    final stdout = data['stdout'];
-    final split = splitAgentHookOutput(stdout is String ? stdout : '');
-    return interpretAgentHookExit(
-      exitCode is int ? exitCode : 0,
-      split.stdout,
-      split.stderr,
-    );
+    return interpretAgentHookTerminalResult(data);
   } catch (e) {
     return AgentHookResult(
       outcome: AgentHookOutcome.failed,

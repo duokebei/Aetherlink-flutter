@@ -1,11 +1,28 @@
+import 'dart:convert';
+
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_budget.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_cancellation.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_event_store.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_llm_client.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_subagent.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_executor.dart';
+import 'package:aetherlink_flutter/features/agent/domain/agent_checkpoint_models.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_event.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_task.dart';
+
+/// 判断一条 `spawn_subagent` 调用是否可能修改工作区：仅内置 `explore` 为
+/// 明确只读子代理，其余（`bash` / `fork` / 自定义档案 / 参数异常）一律保守
+/// 视为可能产生写入，派发前必须通过检查点等待闸门。
+bool subagentCallMayMutate(AgentToolCallRequest call) {
+  try {
+    final decoded = jsonDecode(call.argsJson);
+    if (decoded is Map<String, dynamic>) {
+      final type = (decoded['type'] as String? ?? '').trim();
+      if (type == AgentSubagentType.explore.name) return false;
+    }
+  } catch (_) {}
+  return true;
+}
 
 /// 同批子代理并行跑（对标 Cursor：同轮多个 spawn 并行，父级阻塞等
 /// 全部结果）。派生本身不过审批门：子代理内部的每个工具调用仍走
@@ -17,6 +34,8 @@ Future<void> runSubagentBatch({
   required AgentTask current,
   required List<AgentToolCallRequest> batch,
   required AgentCancellationToken cancel,
+  Future<void> Function(AgentToolCallRequest call, ToolCheckpointScope scope)?
+  beforeMutatingTool,
 }) async {
   final events = <ToolCallEvent>[];
   for (final call in batch) {
@@ -36,6 +55,13 @@ Future<void> runSubagentBatch({
       budget.recordToolResult(ok: false);
     }
     return;
+  }
+  final mutatingCall = batch.where(subagentCallMayMutate).firstOrNull;
+  if (beforeMutatingTool != null && mutatingCall != null) {
+    await beforeMutatingTool(
+      mutatingCall,
+      const ToolCheckpointScope.allRepos(),
+    );
   }
   await Future.wait([
     for (var i = 0; i < batch.length; i++)

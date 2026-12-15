@@ -619,8 +619,8 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
       name: 'browser_hand_off',
       description:
           '把内置浏览器会话交给用户主导（登录、验证码、滑块等 agent 无法'
-          '完成的环节）。用户在「浏览共驾」页面直接看到并操作同一个'
-          '页面（同登录态）。交出后智能体暂停：在用户点「交回给智能体」'
+          '完成的环节）。用户打开内置浏览器旁观时无需调用。主动交出或'
+          '用户点「接管」后，该会话在用户点「交回给智能体」'
           '之前只能观察（read/snapshot），导航/交互会被拒绝。用户交回后用 '
           'browser_take_over 确认并重新快照。',
       inputSchema: {
@@ -1412,11 +1412,12 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
       description:
           '在长驻终端会话里执行一条 shell 命令，返回输出和退出码。默认在与用户共用的'
           '同一个终端里执行（cd、环境变量、venv 等状态跨命令保留）。'
+          '智能体模式下每个话题独立管理终端，同一话题里用户手建的终端也可用。'
           '该终端里上一条命令还没结束（超时 / 等输入 / 全屏程序）时，本条命令不会执行也'
           '不会另开终端，而是返回错误：先用 terminal_session 的 output 等待、write 回答'
           '或 interrupt 中断，再重新执行。'
-          '构建 / 安装 / 测试套件 / 开发服务器等长任务传 background=true：在独立的后台'
-          '会话里运行并立即返回 sessionId，不占用共用终端。'
+          '长任务可传 background=true，提交后立即返回 sessionId。未指定 session 时新建'
+          '独立后台会话，指定时仍占用该会话直至命令结束。'
           '确实需要另一个独立 shell 时传 session 参数（会话名字），不存在会自动新建。'
           '默认目标是内置终端（应用内 Alpine Linux 沙箱）；传 workspace 参数可在'
           ' SSH / Termux 工作区的远端 shell 里执行。'
@@ -1434,7 +1435,7 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
           'command': {'type': 'string', 'description': '要执行的 shell 命令'},
           'session': {
             'type': 'string',
-            'description': '目标会话名字或 ID（可选；存在就复用、不存在自动新建；不传时复用默认会话）',
+            'description': '目标会话名字或 ID。新名字自动建会话，失效 ID 报错。省略时前台复用默认会话，后台新建独立会话。',
           },
           'workspace': {
             'type': 'string',
@@ -1473,13 +1474,14 @@ const Map<String, List<McpToolDefinition>> kBuiltinMcpTools = {
       description:
           '管理长驻终端会话（新建会话不在这里：给 terminal_execute 传 session 名字即可自动创建），'
           '用 action 参数区分操作：'
-          'list 列出所有会话（sessionId、名称、所属工作区、是否正忙）；'
+          'list 列出当前可用的终端（sessionId、名称、工作区、是否正忙）。'
+          'userInput=true 表示用户正在使用，等用户确认回到提示符再操作；'
           'output 回看会话输出（超时/后台命令查进度；结果带 cursor，下次传 '
           'since=cursor 只取新增输出；busy=false 且 lastExitCode 非空即命令已结束）；'
           'write 往运行中进程写 stdin（交互式输入，如回答 [y/n]、REPL；也可用 keys '
           '发方向键/回车驱动选择器；执行前会请用户确认）；'
           'interrupt 发 Ctrl-C 中断会话里卡住/跑飞的前台命令（会话保活）；'
-          'close 关闭不再需要的会话（释放池位；会话数达上限时先 close 再建新会话）。'
+          'close 关闭不再需要的会话。'
           '空闲会话也会自动回收，用户可在终端页手动关闭。',
       inputSchema: {
         'type': 'object',

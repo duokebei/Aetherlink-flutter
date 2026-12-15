@@ -8,6 +8,7 @@ import 'package:aetherlink_flutter/features/agent/application/agent_providers.da
 import 'package:aetherlink_flutter/features/agent/domain/agent_profile.dart';
 import 'package:aetherlink_flutter/features/agent/presentation/mobile/settings/agent_profile_edit_page.dart';
 import 'package:aetherlink_flutter/features/agent/presentation/mobile/sidebar/widgets/agent_sidebar_widgets.dart';
+import 'package:aetherlink_flutter/shared/widgets/app_toast.dart';
 
 class AgentProfileTab extends ConsumerWidget {
   const AgentProfileTab({required this.onGoToTopics, super.key});
@@ -20,12 +21,6 @@ class AgentProfileTab extends ConsumerWidget {
     final theme = Theme.of(context);
     final profiles = ref.watch(agentProfilesProvider);
     final selectedId = ref.watch(selectedAgentProfileIdProvider);
-    final tasks = ref.watch(agentTasksProvider);
-    final counts = <String, int>{};
-    for (final t in tasks) {
-      if (t.isSubtask) continue;
-      counts[t.profileId] = (counts[t.profileId] ?? 0) + 1;
-    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -50,9 +45,9 @@ class AgentProfileTab extends ConsumerWidget {
             children: [
               for (final p in profiles)
                 _ProfileItem(
+                  key: ValueKey(p.id),
                   profile: p,
                   selected: p.id == selectedId,
-                  topicCount: counts[p.id] ?? 0,
                   onSelect: () {
                     ref
                         .read(selectedAgentProfileIdProvider.notifier)
@@ -94,15 +89,14 @@ enum _ProfileMenu { edit, delete }
 
 class _ProfileItem extends ConsumerWidget {
   const _ProfileItem({
+    super.key,
     required this.profile,
     required this.selected,
-    required this.topicCount,
     required this.onSelect,
   });
 
   final AgentProfile profile;
   final bool selected;
-  final int topicCount;
   final VoidCallback onSelect;
 
   Future<void> _onMenu(
@@ -119,17 +113,28 @@ class _ProfileItem extends ConsumerWidget {
           title: '删除智能体',
           message:
               '确定要删除智能体「${profile.name}」吗？'
-              '其所有话题也会被删除，此操作不可撤销。',
+              '其所有话题和子任务将被删除，含手动新建的全部话题终端也会关闭。此操作不可撤销。',
         );
-        if (!ok) return;
-        ref.read(agentTasksProvider.notifier).removeByProfile(profile.id);
-        ref.read(agentProfilesProvider.notifier).remove(profile.id);
+        if (!ok || !context.mounted) return;
+        final sidebar = context
+            .findAncestorStateOfType<ScaffoldState>()
+            ?.context;
+        final removal = ref
+            .read(agentProfilesProvider.notifier)
+            .remove(profile.id);
         if (ref.read(selectedAgentProfileIdProvider) == profile.id) {
           final remaining = ref.read(agentProfilesProvider);
           ref
               .read(selectedAgentProfileIdProvider.notifier)
               .select(remaining.isEmpty ? '' : remaining.first.id);
           ref.read(selectedAgentTaskIdProvider.notifier).select(null);
+        }
+        try {
+          await removal;
+        } catch (error) {
+          if (sidebar != null && sidebar.mounted) {
+            AppToast.error(sidebar, '删除智能体失败：$error');
+          }
         }
     }
   }
@@ -138,6 +143,15 @@ class _ProfileItem extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    final topicCount = ref.watch(
+      agentTasksProvider.select((tasks) {
+        var n = 0;
+        for (final t in tasks) {
+          if (!t.isSubtask && t.profileId == profile.id) n++;
+        }
+        return n;
+      }),
+    );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Material(

@@ -18,6 +18,7 @@ import 'package:aetherlink_flutter/app/di/skills_access.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_permission_rules.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_providers.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_skill_visibility.dart';
+import 'package:aetherlink_flutter/features/agent/application/agent_tool_detail.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/context_breakdown.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_approval_registry.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_cancellation.dart';
@@ -32,6 +33,7 @@ import 'package:aetherlink_flutter/features/agent/application/engine/agent_subag
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_system_prompt.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/agent_tool_executor.dart';
 import 'package:aetherlink_flutter/features/agent/application/engine/approval_gate.dart';
+import 'package:aetherlink_flutter/features/agent/domain/agent_checkpoint_models.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_event.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_hooks.dart';
 import 'package:aetherlink_flutter/features/agent/domain/agent_profile.dart';
@@ -59,6 +61,7 @@ import 'package:aetherlink_flutter/shared/domain/mcp_server.dart';
 import 'package:aetherlink_flutter/shared/domain/mcp_tool.dart';
 import 'package:aetherlink_flutter/shared/domain/model.dart';
 import 'package:aetherlink_flutter/shared/domain/skill.dart';
+import 'package:aetherlink_flutter/shared/domain/terminal_output_buffer.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/browser/browser_tool.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/builtin_tool_catalog.dart';
 import 'package:aetherlink_flutter/shared/mcp_tools/file_editor/file_editor_support.dart';
@@ -121,6 +124,9 @@ class AgentRuntime {
     bool enableSubagents = true,
     String? boundWorkspaceId,
     Model? modelOverride,
+    // 浏览器会话的作用域：传任务 id，同一话题跨轮次复用同一批浏览器会话
+    //（交接给用户后，下一轮还能回到那一页），共驾页也据此找回所属话题。
+    String? taskId,
   }) async {
     // 模式动态目录（免重启模式切换）：按模式懒装配并缓存，LLM
     // 客户端每轮按任务当前模式解析，enter/exit_plan_mode 落库后
@@ -149,6 +155,7 @@ class AgentRuntime {
         _refOf,
         catalog,
         boundWorkspaceId: boundWorkspaceId,
+        browserScope: taskId,
       ),
       catalog,
       boundWorkspaceId: boundWorkspaceId,
@@ -700,91 +707,93 @@ class _GatewayAgentLlmClient implements AgentLlmClient {
       // 自动重试（对齐 kelivo）：首个数据块之前的网络断开 / 5xx / 限流等
       // 退避重发，最多 kLlmMaxRetries 次；已收到数据后的错误原样抛出。
       for (var attempt = 0; ; attempt++) {
-      var received = false;
-      try {
-      await for (final chunk in gateway.streamChat(
-        request,
-        cancelToken: llmCancel,
-      )) {
-        received = true;
-        switch (chunk) {
-          case LlmTextDelta(:final text):
-            buffer.write(text);
-            onTextDelta?.call(buffer.toString());
-          case LlmReasoningDelta(:final text):
-            reasoning.write(text);
-            onReasoningDelta?.call(reasoning.toString());
-          case LlmToolCallDelta(
-            :final key,
-            :final id,
-            :final name,
-            :final argsTextSoFar,
-          ):
-            deltaKeys[key] = (id: id, name: name);
-            if (onToolCallDelta != null) {
-              await onToolCallDelta(key, name, argsTextSoFar);
-            }
-          case LlmToolCallChunk(:final call):
-            calls.add(call);
-            if (onToolCall != null) {
-              String? streamKey;
-              for (final entry in deltaKeys.entries) {
-                final matchesId =
-                    call.id.isNotEmpty && entry.value.id == call.id;
-                final matchesName =
-                    entry.value.id == null && entry.value.name == call.name;
-                if (matchesId || matchesName) {
-                  streamKey = entry.key;
-                  break;
-                }
-              }
-              // 兜底：id/name 都对不上但只剩一个流 key（个别网关 id 在
-              // delta 与最终块间不一致），仍复用该预建事件，避免出现
-              // 一条永远停在部分参数的孤儿事件 + 一条重复事件。
-              streamKey ??= deltaKeys.length == 1 ? deltaKeys.keys.first : null;
-              if (streamKey != null) deltaKeys.remove(streamKey);
-              await onToolCall(
-                AgentToolCallRequest(
-                  id: call.id.isEmpty ? call.name : call.id,
-                  name: call.name,
-                  argsJson: call.arguments,
-                  argSummary: _summarizeArgs(call.name, call.arguments),
-                ),
-                streamKey,
-              );
-            }
-          case LlmDone(usage: final usage, finishReason: final reason):
-            if (usage != null) {
-              totalTokens = usage.totalTokens;
-              promptTokens = usage.promptTokens;
-            }
-            if (reason != null) finishReason = reason;
-        }
-      }
-      break;
-      } on Object catch (error) {
-        // 用户暂停/终止：取消中断流属预期，保留已产出的部分文本。
-        if (llmCancel.isCancelled) {
-          return AgentLlmTurn(text: buffer.toString());
-        }
-        if (received ||
-            attempt >= kLlmMaxRetries ||
-            !shouldRetryLlmError(error)) {
-          rethrow;
-        }
-        final delay = llmRetryDelay(attempt);
-        final retries = ref.read(llmRetryStatusProvider.notifier);
-        final retryKey = agentLlmRetryKey(context.task.id);
-        retries.begin(retryKey, attempt, delay, error);
+        var received = false;
         try {
-          await llmRetryWait(delay, cancelled: llmCancel.whenCancelled);
-        } finally {
-          retries.clear(retryKey);
+          await for (final chunk in gateway.streamChat(
+            request,
+            cancelToken: llmCancel,
+          )) {
+            received = true;
+            switch (chunk) {
+              case LlmTextDelta(:final text):
+                buffer.write(text);
+                onTextDelta?.call(buffer.toString());
+              case LlmReasoningDelta(:final text):
+                reasoning.write(text);
+                onReasoningDelta?.call(reasoning.toString());
+              case LlmToolCallDelta(
+                :final key,
+                :final id,
+                :final name,
+                :final argsTextSoFar,
+              ):
+                deltaKeys[key] = (id: id, name: name);
+                if (onToolCallDelta != null) {
+                  await onToolCallDelta(key, name, argsTextSoFar);
+                }
+              case LlmToolCallChunk(:final call):
+                calls.add(call);
+                if (onToolCall != null) {
+                  String? streamKey;
+                  for (final entry in deltaKeys.entries) {
+                    final matchesId =
+                        call.id.isNotEmpty && entry.value.id == call.id;
+                    final matchesName =
+                        entry.value.id == null && entry.value.name == call.name;
+                    if (matchesId || matchesName) {
+                      streamKey = entry.key;
+                      break;
+                    }
+                  }
+                  // 兜底：id/name 都对不上但只剩一个流 key（个别网关 id 在
+                  // delta 与最终块间不一致），仍复用该预建事件，避免出现
+                  // 一条永远停在部分参数的孤儿事件 + 一条重复事件。
+                  streamKey ??= deltaKeys.length == 1
+                      ? deltaKeys.keys.first
+                      : null;
+                  if (streamKey != null) deltaKeys.remove(streamKey);
+                  await onToolCall(
+                    AgentToolCallRequest(
+                      id: call.id.isEmpty ? call.name : call.id,
+                      name: call.name,
+                      argsJson: call.arguments,
+                      argSummary: _summarizeArgs(call.name, call.arguments),
+                    ),
+                    streamKey,
+                  );
+                }
+              case LlmDone(usage: final usage, finishReason: final reason):
+                if (usage != null) {
+                  totalTokens = usage.totalTokens;
+                  promptTokens = usage.promptTokens;
+                }
+                if (reason != null) finishReason = reason;
+            }
+          }
+          break;
+        } on Object catch (error) {
+          // 用户暂停/终止：取消中断流属预期，保留已产出的部分文本。
+          if (llmCancel.isCancelled) {
+            return AgentLlmTurn(text: buffer.toString());
+          }
+          if (received ||
+              attempt >= kLlmMaxRetries ||
+              !shouldRetryLlmError(error)) {
+            rethrow;
+          }
+          final delay = llmRetryDelay(attempt);
+          final retries = ref.read(llmRetryStatusProvider.notifier);
+          final retryKey = agentLlmRetryKey(context.task.id);
+          retries.begin(retryKey, attempt, delay, error);
+          try {
+            await llmRetryWait(delay, cancelled: llmCancel.whenCancelled);
+          } finally {
+            retries.clear(retryKey);
+          }
+          if (llmCancel.isCancelled) {
+            return AgentLlmTurn(text: buffer.toString());
+          }
         }
-        if (llmCancel.isCancelled) {
-          return AgentLlmTurn(text: buffer.toString());
-        }
-      }
       }
     } finally {
       cancel?.removeListener(onCancelSignal);
@@ -1345,8 +1354,10 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
     Ref Function() refOf,
     this._catalog, {
     String? boundWorkspaceId,
+    String? browserScope,
   }) : _refOf = refOf,
-       _boundWorkspaceId = boundWorkspaceId {
+       _boundWorkspaceId = boundWorkspaceId,
+       _browserScope = browserScope {
     _executor = ChatToolExecutor(
       refOf,
       assistantId: () => '',
@@ -1365,13 +1376,16 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
   /// 锚定它（而不是内置终端/当前工作区），避免智能体越出绑定工作区
   /// 看到/操作其他终端会话。
   final String? _boundWorkspaceId;
+
+  /// 浏览器会话作用域（任务 id）。为空时退回运行级会话键，行为同旧版。
+  final String? _browserScope;
+
   final Ref Function() _refOf;
   late final ChatToolExecutor _executor;
 
   /// 命令类工具已流出的实时输出（按调用 id）：引擎超时兜底时取头尾
   /// 摘录回填给模型；调用自然结束后清理。缓冲封顶防长命令刷爆内存。
-  static const int _kLiveOutputBufferCap = 200000;
-  final Map<String, StringBuffer> _liveOutput = {};
+  final Map<String, TerminalOutputBuffer> _liveOutput = {};
 
   @override
   Duration timeoutFor(AgentToolCallRequest call, Duration fallback) {
@@ -1395,12 +1409,34 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
 
   @override
   String? partialOutput(AgentToolCallRequest call) =>
-      _liveOutput[call.id]?.toString();
+      _liveOutput[call.id]?.render();
 
   @override
   bool isConcurrencySafe(AgentToolCallRequest call) {
     final route = _catalog.routes[call.name];
     return route != null && toolRouteIsReadOnly(route);
+  }
+
+  @override
+  ToolCheckpointScope checkpointScope(AgentToolCallRequest call) {
+    final route = _catalog.routes[call.name];
+    if (route == null) return const ToolCheckpointScope.none();
+    return switch (route) {
+      FileEditorToolRoute() || PptxToolRoute() || TerminalToolRoute() =>
+        resolveToolCheckpointScope(route.toolName, call.argsJson),
+      StdioToolRoute() => const ToolCheckpointScope.allRepos(),
+      KnowledgeToolRoute() ||
+      SettingsToolRoute() ||
+      BuiltinToolRoute() ||
+      SkillReadToolRoute() ||
+      McpToolsLoadToolRoute() ||
+      BridgeToolRoute() ||
+      WebSearchToolRoute() ||
+      MemorySearchToolRoute() ||
+      GenerateImageToolRoute() ||
+      GenerateVideoToolRoute() ||
+      RemoteToolRoute() => const ToolCheckpointScope.none(),
+    };
   }
 
   @override
@@ -1436,8 +1472,18 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
     // 覆盖模型显式传入的 workspace。话题切换工作区（A→B）后，历史上下文里
     // 残留的 `workspace: A` / A 的会话 ID 会让模型继续在 A 的终端里执行，
     // 而工作台终端 tab 只显示 B 的会话——两边错位。强制覆盖后 A 的会话 ID
-    // 在 B 池内查不到，会按名字在 B 里新建，行为与工作台一致。
+    // 在 B 池内查不到时会明确报告会话失效。
     final bound = _boundWorkspaceId;
+    if (route is TerminalToolRoute &&
+        (bound == null ||
+            bound.isEmpty ||
+            call.invocation?.workspaceId != bound)) {
+      return const AgentToolResult(
+        ok: false,
+        summary: '终端会话不可用',
+        detail: '缺少当前话题的终端上下文或工作区绑定已变化。',
+      );
+    }
     if (bound != null &&
         bound.isNotEmpty &&
         (route is TerminalToolRoute || route is FileEditorToolRoute)) {
@@ -1467,28 +1513,22 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
       // skills 目录），合并全局技能库后执行；其余路由照常分发。
       final pending = route is SkillReadToolRoute
           ? _readSkillWithProjectSkills(args)
+          : route is BuiltinToolRoute &&
+                route.serverName == kBrowserServerName &&
+                (_browserScope?.isNotEmpty ?? false)
+          ? runBrowserTool(route.toolName, args, scope: _browserScope)
           : _executor.runTool(
               route,
               call.name,
               args,
               cancelSignal: interrupted.future,
+              isCanceled: () => interrupted.isCompleted,
+              invocation: call.invocation,
               onOutput: route is TerminalToolRoute
                   ? (chunk) {
-                      final buffer = _liveOutput.putIfAbsent(
-                        call.id,
-                        StringBuffer.new,
-                      );
-                      buffer.write(chunk);
-                      if (buffer.length > _kLiveOutputBufferCap) {
-                        final text = buffer.toString();
-                        buffer
-                          ..clear()
-                          ..write(
-                            text.substring(
-                              text.length - _kLiveOutputBufferCap ~/ 2,
-                            ),
-                          );
-                      }
+                      _liveOutput
+                          .putIfAbsent(call.id, createAgentTimeoutBuffer)
+                          .write(chunk);
                     }
                   : null,
             );
@@ -1611,13 +1651,81 @@ class _McpAgentToolExecutor extends AgentToolExecutor {
     );
   }
 
-  String _resultSummary(McpToolResult result) {
-    final firstLine = result.text.trim().split('\n').first;
-    final head = firstLine.length > 40
-        ? '${firstLine.substring(0, 40)}…'
-        : firstLine;
-    return result.isError ? '失败 ✗ $head' : head;
+  String _resultSummary(McpToolResult result) => summarizeMcpToolResult(result);
+}
+
+/// 把 MCP 工具原始返回压缩为单行事件流摘要（不超过 40 字符）。
+///
+/// 内置工具普遍返回多行美化 JSON，直接取首行只会得到 `{`；这里优先提取
+/// 结构化 `error` / `message` 与终端常见状态字段。
+String summarizeMcpToolResult(McpToolResult result) {
+  final raw = _extractToolSummaryLine(result.text, isError: result.isError);
+  final head = raw.length > 40 ? '${raw.substring(0, 40)}…' : raw;
+  return result.isError ? '失败 ✗ $head' : head;
+}
+
+String _extractToolSummaryLine(String text, {required bool isError}) {
+  final trimmed = text.trim();
+  if (trimmed.isEmpty) return isError ? '执行失败' : '完成';
+  if (trimmed.startsWith('{')) {
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is Map) {
+        final err = decoded['error'] ?? decoded['message'];
+        if ((isError || decoded['success'] == false) &&
+            err is String &&
+            err.trim().isNotEmpty) {
+          return _firstNonEmptyLine(err);
+        }
+        final data = decoded['data'];
+        if (data is Map) {
+          if (data['waitingInput'] == true) return '等待输入';
+          if (data['background'] == true) return '已在后台运行';
+          if (data['timedOut'] == true) return '执行超时';
+          if (data['canceled'] == true) return '已取消';
+          if (data['exitCode'] is int) {
+            final code = data['exitCode'] as int;
+            return code == 0 ? '完成' : '退出码 $code';
+          }
+          if (data['closed'] == true) return '已关闭';
+          if (data['written'] == true) return '已写入';
+          if (data['interrupted'] == true) return '已中断';
+          if (data['sessions'] is List) {
+            return '${(data['sessions'] as List).length} 个终端';
+          }
+          final msg = data['message'] ?? data['summary'];
+          if (msg is String && msg.trim().isNotEmpty) {
+            return _firstNonEmptyLine(msg);
+          }
+          return isError ? '执行失败' : '完成';
+        }
+        if (data is String && data.trim().isNotEmpty) {
+          return _firstNonEmptyLine(data);
+        }
+        if (err is String && err.trim().isNotEmpty) {
+          return _firstNonEmptyLine(err);
+        }
+        return isError ? '执行失败' : '完成';
+      }
+    } on FormatException {
+      // 非合法或已截断的 JSON，退回按行提取。
+    }
   }
+  for (final line in trimmed.split('\n')) {
+    final s = line.trim();
+    if (s.isNotEmpty && s != '{' && s != '}' && s != '[' && s != ']') {
+      return s;
+    }
+  }
+  return isError ? '执行失败' : '完成';
+}
+
+String _firstNonEmptyLine(String text) {
+  for (final line in text.split('\n')) {
+    final s = line.trim();
+    if (s.isNotEmpty) return s;
+  }
+  return text.trim();
 }
 
 /// 真实审批门（审批重构 PR2：统一规则引擎）：

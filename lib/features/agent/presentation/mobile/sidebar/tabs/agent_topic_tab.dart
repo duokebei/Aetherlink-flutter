@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'package:aetherlink_flutter/app/di/agent_terminal_access.dart';
 import 'package:aetherlink_flutter/app/di/workspace_access.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_providers.dart';
 import 'package:aetherlink_flutter/features/agent/application/agent_task_runner.dart';
@@ -16,6 +17,7 @@ import 'package:aetherlink_flutter/features/agent/presentation/mobile/widgets/ag
 import 'package:aetherlink_flutter/features/workspace/presentation/mobile/file_ops/primary_terminal_sheet.dart';
 import 'package:aetherlink_flutter/shared/utils/haptics.dart';
 import 'package:aetherlink_flutter/shared/widgets/app_toast.dart';
+import 'package:aetherlink_flutter/shared/widgets/sidebar_host.dart';
 
 class AgentTopicTab extends ConsumerStatefulWidget {
   const AgentTopicTab({super.key});
@@ -48,27 +50,37 @@ class _AgentTopicTabState extends ConsumerState<AgentTopicTab> {
   void _openTask(String taskId) {
     Haptics.instance.onListItem();
     ref.read(selectedAgentTaskIdProvider.notifier).select(taskId);
-    Navigator.of(context).pop();
+    SidebarScope.maybeOf(context)?.closeIfDrawer();
   }
 
   /// 新建话题（对齐聊天 TopicsController.create）：立即创建一条空白
   /// 草稿话题并选中，列表按最近活跃排序自然浮到顶部；当前已有
   /// 空白草稿时直接复用，不堆重复空话题。
   Future<void> _createTopic(AgentProfile profile, List<AgentTask> tasks) async {
-    final navigator = Navigator.of(context);
+    final sidebar = SidebarScope.maybeOf(context);
     final existingDraft = tasks
         .where((t) => t.status == AgentTaskStatus.draft)
         .firstOrNull;
-    final task =
-        existingDraft ??
-        await ref
-            .read(agentTaskRunnerProvider.notifier)
-            .createDraft(
-              profile: profile,
-              mode: ref.read(agentUiSettingsControllerProvider).defaultMode,
-            );
+    final AgentTask task;
+    try {
+      task =
+          existingDraft ??
+          await ref
+              .read(agentTaskRunnerProvider.notifier)
+              .createDraft(
+                profile: profile,
+                mode: ref.read(agentUiSettingsControllerProvider).defaultMode,
+              );
+    } on WorkspaceSessionException catch (error) {
+      if (mounted) AppToast.warning(context, error.message);
+      return;
+    }
+    if (!mounted ||
+        !ref.read(agentTasksProvider.notifier).acceptsSubmission(task)) {
+      return;
+    }
     ref.read(selectedAgentTaskIdProvider.notifier).select(task.id);
-    navigator.pop();
+    sidebar?.closeIfDrawer();
   }
 
   @override
@@ -144,18 +156,12 @@ class _AgentTopicTabState extends ConsumerState<AgentTopicTab> {
             onChanged: (v) => setState(() => _query = v),
           ),
         Expanded(
-          child: ListView(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            children: [
-              for (final t in visible)
-                _TaskCard(
-                  task: t,
-                  selected: t.id == selectedTaskId,
-                  onTap: () => _openTask(t.id),
-                ),
-              if (visible.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 32),
+          child: visible.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 32,
+                  ),
                   child: Text(
                     searching ? '没有找到话题' : '还没有话题，点右上角 + 新建',
                     textAlign: TextAlign.center,
@@ -163,9 +169,20 @@ class _AgentTopicTabState extends ConsumerState<AgentTopicTab> {
                       color: cs.onSurface.withValues(alpha: 0.5),
                     ),
                   ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  itemCount: visible.length,
+                  itemBuilder: (_, i) {
+                    final t = visible[i];
+                    return _TaskCard(
+                      key: ValueKey(t.id),
+                      task: t,
+                      selected: t.id == selectedTaskId,
+                      onTap: () => _openTask(t.id),
+                    );
+                  },
                 ),
-            ],
-          ),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 8),
@@ -189,6 +206,7 @@ enum _TaskMenu { rename, workspace, togglePin, delete }
 /// + 两击确认快速删除（对齐聊天话题项）。
 class _TaskCard extends ConsumerWidget {
   const _TaskCard({
+    super.key,
     required this.task,
     required this.selected,
     required this.onTap,
@@ -222,9 +240,9 @@ class _TaskCard extends ConsumerWidget {
         final ok = await agentConfirmDialog(
           context,
           title: '删除话题',
-          message: '确定要删除此话题吗？此操作不可撤销。',
+          message: '删除话题会同时删除子任务，关闭这些话题下的所有终端（含手动新建）。此操作不可撤销。',
         );
-        if (ok) _delete(ref);
+        if (ok && context.mounted) await _delete(context, ref);
     }
   }
 
@@ -313,17 +331,72 @@ class _TaskCard extends ConsumerWidget {
       id = workspace.id;
       name = workspace.name;
     }
-    if (id == task.workspaceId) return;
-    await ref
-        .read(agentTasksProvider.notifier)
-        .updateWorkspace(task.id, id, name);
+    if (!context.mounted || id == task.workspaceId) return;
+    try {
+      await ref
+          .read(agentTasksProvider.notifier)
+          .updateWorkspace(
+            task.id,
+            id,
+            name,
+            expectedWorkspaceId: task.workspaceId,
+            confirmStop: (commands) async {
+              final confirmed = await showDialog<bool>(
+                context: context,
+                builder: (ctx) => AlertDialog(
+                  title: const Text('关闭话题终端并切换工作区？'),
+                  scrollable: true,
+                  content: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '切换到「$name」会关闭此话题在原工作区的所有终端（含手动新建）。以下终端有命令或手动输入，未保存的内容可能丢失。',
+                      ),
+                      for (final command in commands)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 10),
+                          child: Text(
+                            command,
+                            style: const TextStyle(fontFamily: 'monospace'),
+                          ),
+                        ),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(ctx).pop(false),
+                      child: const Text('取消'),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.of(ctx).pop(true),
+                      child: const Text('关闭并切换'),
+                    ),
+                  ],
+                ),
+              );
+              return context.mounted && confirmed == true;
+            },
+          );
+    } on WorkspaceSessionException catch (error) {
+      if (context.mounted) AppToast.warning(context, error.message);
+    } catch (error) {
+      if (context.mounted) AppToast.error(context, '切换工作区失败：$error');
+    }
   }
 
-  void _delete(WidgetRef ref) {
+  Future<void> _delete(BuildContext context, WidgetRef ref) async {
+    final sidebar = context.findAncestorStateOfType<ScaffoldState>()?.context;
     if (ref.read(selectedAgentTaskIdProvider) == task.id) {
       ref.read(selectedAgentTaskIdProvider.notifier).select(null);
     }
-    ref.read(agentTasksProvider.notifier).remove(task.id);
+    try {
+      await ref.read(agentTasksProvider.notifier).remove(task.id);
+    } catch (error) {
+      if (sidebar != null && sidebar.mounted) {
+        AppToast.error(sidebar, '删除话题失败：$error');
+      }
+    }
   }
 
   @override
@@ -425,7 +498,7 @@ class _TaskCard extends ConsumerWidget {
                       size: 16,
                       box: 20,
                       color: cs.onSurface,
-                      onConfirm: () => _delete(ref),
+                      onConfirm: () => _delete(context, ref),
                     ),
                   ],
                 ),
